@@ -2,6 +2,95 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.6.0] - 2026-12-03
+
+回应 issue #5：LRA 自己生成的 `lra.md` 里承诺了几条命令/行为，但 CLI 里对不上——
+agent 按 Ralph Loop 七步走会卡在第 7 步，或者拿到一句 desc 就去干活、规格看不到。
+
+### 🔍 `lra show` 现在会吐出任务规格
+
+`create --requirements/--acceptance/--design` 和 `split --plan-file` 写的规格
+以前只落在 `task_list.json` 的 `tasks[].variables` 里，`lra show` 一个字都不输出——
+agent 拿到一个 task id 只能去刨 json。
+
+- `--json` 输出加 `variables`（没有就整个 key 省略，不塞空对象）。
+- 文本模式加一段「任务规格」，requirements / acceptance / deliverables 逐条列出。
+- 既有 12 个 key 一个没动。
+
+### 📋 `lra ready` 列出可认领的子任务
+
+`lra split` 拆出来的子单以前只在 `lra list` 里可见，`lra ready` 一律不列——
+而子单往往才是真正该干的活，agent 按 ready 找活正好会漏掉。
+
+- ready 现在合并顶层任务与子任务后统一排序取 limit。
+- 父锁闸门保留：父任务被认领但没 publish 时，子任务仍然不出现（放行靠 publish）。
+- `tests/test_ready.py` 一行没改（它测的是 API 层，不含「ready 不含子任务」的断言）。
+
+### 🔗 `lra deps add / remove` 增删任务依赖
+
+`lra.md` 命令参考里写了 `lra deps add <child> <parent>`，CLI 里却只有只读的
+`lra deps <id>`。
+
+- `TaskManager.add_dependency / remove_dependency`：存在性/自依赖/重复校验 +
+  环检测（复用 `_detect_cycle` 的 DFS 口径，把还没落盘的边也算进去），
+  落盘走 SafeJson 原子写。
+- 依赖不满足时子任务置 `blocked`（与 `lra create` 一致），父任务完成后自动解锁。
+- 旧的 `lra deps <id>` 与 `--dependents` 形态原样保留。
+
+### ✅ 新增 `lra check <task_id>`：Ralph Loop 第 7 步不再卡住
+
+`lra.md` 的「Constitution 质量门控」章节写了 `lra check <id>`，CLI 里没有这个子命令。
+
+- Constitution 门控复用 `set completed` 同一份 `_validate_constitution`；
+  模板质量门控复用 `set completed` 之后紧接着跑的 `check_quality_by_template`。
+- **退出码非 0 = 现在标 completed 过不去**——agent 靠退出码决定是修还是标。
+- `enforcement=disabled` 时只报告不判失败，与 `set completed` 的实际行为一致。
+- 补回 quality_checker 里被覆盖掉的门控 type（报告里不再全是 unknown）。
+
+### 📄 任务书里的交付物与验收清单不再永远是占位
+
+- deliverables 渲染进「交付物」段，acceptance 渲染进「验证证据」的勾选项清单。
+- 模板没渲染时由 LRA 兜底补上；静态 HTML 注释占位被真实清单顶掉。
+- 自定义模板里已经渲染了的就绝不插手，且不会触发内置模板覆盖用户改过的 task.yaml。
+- deliverables/acceptance 传字符串时按行归一化，避免 Jinja 的 for 拆成一个个字符。
+
+### 🔓 `publish` 说清语义，并如实报告结果
+
+`lra publish <parent>` 以前只报一句 `released N children`，N=0 时完全看不出发生了什么。
+
+- **publish 是锁操作，不是状态流转**：子任务状态保持 pending（pending 就是待认领）。
+- 真正生效的两件事：释放子任务的 LOCKED_BY_PARENT 锁 + 在父锁上打
+  `children_published`，打开子任务的认领闸门。
+- 逐个子任务报告 status / lock_status / claimable / reason，外加
+  released / newly_claimable / already_claimable 计数。
+- 父任务没认领就 `not_claimed` + 可执行 hint，不再报 ok。
+- `docs/PUBLISH_BEHAVIOR.md` 按源码重写：旧版三处描述与实现不符
+  （子任务锁是认领父任务时才上的、publish 恰恰是解除父锁控制的那一步、
+  publish 之后任何 agent 都能认领子任务）。
+
+### 🔢 版本号统一从包元数据取
+
+- `lra --help` banner / argparse description / `lra version` 三处口径一致。
+- `importlib.metadata.version("long-run-agent")` 优先，取不到回落到
+  `config.CURRENT_VERSION`（= pyproject 的 version，有测试守着这条不变量）。
+- 该 import 改为**函数内惰性 import**：3.12 下顶层 import 会把 inspect 拉进
+  import 链，而环境里若有同名文件遮蔽标准库，所有命令都会挂掉。
+
+### 🚦 失败命令现在以非 0 退出
+
+`lra publish` / `lra claim` 失败时以前也返回 0——agent 看到「成功」的退出码
+就往下走，实际什么都没发生（例如任务书没填满时 claim 会拒绝，但退出码是 0）。
+现在与新增的 deps add / check 口径一致，失败即非 0。
+老的 `lra set` 仍保持 exit 0 的历史行为（改它要评估既有脚本）。
+
+### ✅ 验证
+
+- 测试：基线 3 failed / 177 passed → 现在 3 failed / 216 passed（3 条为既有失败）。
+- 新增 39 例：test_issue5_cli_surface.py / test_task_file_spec.py /
+  test_deps_commands.py / test_check_command.py，全部走真实 CLI 子进程。
+- CI 矩阵（ubuntu/windows × Python 3.10/3.11/3.12）全绿。
+- 手工走查：create → show → split → ready → deps add/remove → check → publish → 版本号。
+
 ## [5.5.0] - 2026-11-03
 
 回应 issue #4：环境缺依赖时，`lra create` 静默回滚，报错被"任务已回滚"的话术盖住，

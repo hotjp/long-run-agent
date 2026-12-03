@@ -38,8 +38,8 @@ def _import_filelock():
             f"（例如当前目录下有个 inspect.py）——`lra doctor --check runtime_dependencies` 会指出这一点"
         ) from e
 
-CURRENT_VERSION = "5.5.0"
-LRA_VERSION = "5.5.0"
+CURRENT_VERSION = "5.6.0"
+LRA_VERSION = "5.6.0"
 SCHEMA_VERSION = "2026-02-25"
 
 
