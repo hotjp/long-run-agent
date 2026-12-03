@@ -314,11 +314,41 @@ def test_publish_without_claim_reports_error(project):
     task_id = _create_task(project)
     _split(project, task_id)
 
-    data = _json_out(["publish", task_id], project)
+    # 出错要以非 0 退出（agent 靠退出码判断 publish 有没有生效，不能只读文本）
+    rc, out, err = _run(["publish", task_id, "--json"], project)
+    data = json.loads(out.strip().splitlines()[-1])
 
+    assert rc != 0, f"publish 失败时应非 0 退出: rc={rc} out={out!r}"
     assert data["ok"] is False
     assert data["error"] == "not_claimed"
     assert "lra claim" in data["hint"]
+
+
+def test_publish_unknown_task_exits_non_zero(project):
+    """任务不存在也要非 0 退出 —— 否则 agent 会以为发布成功了。"""
+    rc, out, err = _run(["publish", "no_such_task"], project)
+
+    assert rc != 0, f"publish 不存在的任务时应非 0 退出: rc={rc} out={out!r}"
+
+
+def test_publish_success_exits_zero(project):
+    """成功路径保持 exit 0。"""
+    # 带 variables 建任务：任务书才填得满（没填的任务按设计不可认领）
+    task_id = _create_task(
+        project,
+        variables={
+            "requirements": "整体需求",
+            "acceptance": ["整体验收"],
+            "deliverables": ["src/app.tsx"],
+        },
+    )
+    _split(project, task_id)
+    rc, out, err = _run(["claim", task_id], project)
+    assert rc == 0, err
+
+    rc, out, err = _run(["publish", task_id], project)
+
+    assert rc == 0, f"publish 成功时应 exit 0: rc={rc} out={out!r}"
 
 
 def test_publish_without_children_says_so(project):
@@ -375,3 +405,16 @@ def test_pyproject_version_is_the_single_source_of_truth():
 
     assert match, "pyproject.toml 里找不到 version"
     assert CURRENT_VERSION == match.group(1)
+
+
+def test_claim_unfilled_task_exits_non_zero(project):
+    """任务书没填满就认领不了 —— 退出码必须非 0，agent 才知道要去填任务书。
+
+    历史行为是 exit 0：agent 看到"成功"的退出码就往下走，任务却永远认领不到。
+    """
+    task_id = _create_task(project)  # 不带 variables ⇒ 任务书是空的
+
+    rc, out, err = _run(["claim", task_id], project)
+
+    assert rc != 0, f"任务未填充时 claim 应非 0 退出: rc={rc} out={out!r}"
+    assert "尚未填充" in out or "无法认领" in out

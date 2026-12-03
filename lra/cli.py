@@ -2256,7 +2256,8 @@ class LRACLI:
                     },
                     json_mode,
                 )
-                return
+                # 退出码非 0：任务不可认领是个错误，agent 靠退出码才知道要先去填任务书
+                sys.exit(1)
 
             print("⚠️ 任务尚未填充详情，无法认领\n")
             print("📝 请先编辑任务文件补充以下内容:\n")
@@ -2281,7 +2282,8 @@ class LRACLI:
                 print()
 
             print(f"💡 提示: 填写完成后再次执行 lra claim {task_id} 即可")
-            return
+            # 退出码非 0：与 JSON 分支保持一致
+            sys.exit(1)
 
         success, result = self.locks_manager.claim(task_id)
         output(result if success else {"error": "claim_failed", "detail": result}, json_mode)
@@ -2306,7 +2308,8 @@ class LRACLI:
         task = self.task_manager.get(task_id)
         if not task:
             output({"error": "not_found", "task_id": task_id}, json_mode)
-            return
+            # 退出码非 0：agent 靠退出码判断这次 publish 有没有生效
+            sys.exit(1)
 
         children = self.task_manager.get_children(task_id)
         lock = self.locks_manager.get_lock(task_id)
@@ -2325,7 +2328,9 @@ class LRACLI:
             else:
                 print(f"❌ {payload['detail']}")
                 print(f"   {payload['hint']}")
-            return
+            # 退出码非 0：agent 靠退出码判断这次 publish 有没有生效
+            #   （与新增的 deps add / check 口径一致；老的 claim / set 仍保持 exit 0 的历史行为）
+            sys.exit(1)
 
         # 发布前先记下子任务的状态：发布后要能说清"到底改了什么"
         before = {}
