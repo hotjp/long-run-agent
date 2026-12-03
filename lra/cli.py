@@ -983,10 +983,10 @@ class LRACLI:
         # 与 get_ready_tasks 保持同一套状态口径
         done_statuses = {"completed", "truly_completed", "force_completed"}
         hidden_from_ready = done_statuses | {"skipped", "cancelled"}
-        dep_satisfied = done_statuses | {"cancelled"}
 
         children: List[Dict[str, Any]] = []
-        for task in self.task_manager.list_all():
+        all_tasks = self.task_manager.list_all()
+        for task in all_tasks:
             parent_id = task.get("parent_id")
             if not parent_id:
                 continue
@@ -995,27 +995,10 @@ class LRACLI:
             if task.get("status", "pending") in hidden_from_ready:
                 continue
 
-            # 依赖是否满足（与 get_ready_tasks 同口径：cancelled 视为已了结）
-            dependencies = task.get("dependencies", []) or []
-            dependency_type = task.get("dependency_type", "all")
-            blocked_by = []
-            for dep_id in dependencies:
-                dep_task = self.task_manager.get(dep_id)
-                if not dep_task:
-                    blocked_by.append({"id": dep_id, "reason": "task_not_found"})
-                    continue
-                dep_status = dep_task.get("status", "pending")
-                if dep_status not in dep_satisfied:
-                    blocked_by.append(
-                        {
-                            "id": dep_id,
-                            "status": dep_status,
-                            "description": dep_task.get("description", "")[:50],
-                        }
-                    )
-            if dependency_type == "all" and blocked_by:
-                continue
-            if dependency_type == "any" and len(blocked_by) == len(dependencies):
+            # 依赖是否满足（与 get_ready_tasks 共用同一套 fail-closed 口径：
+            # 缺失依赖阻塞，非法 dependency_type 按 all 处理）
+            blocked_by = self.task_manager._blocking_dependencies(task, all_tasks)
+            if blocked_by:
                 continue
 
             # 父任务被认领但还没 publish：子任务的认领闸门还关着
