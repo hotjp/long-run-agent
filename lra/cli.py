@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
-LRA CLI v5.4.0
+LRA CLI
 AI Agent 任务管理 + 质量保障
+
+版本号不在这里写死：统一取 CLI_VERSION（见 _resolve_cli_version）。
+以前 docstring / banner / argparse description 里各写了一个版本号，
+跟 `lra version` 报的对不上，同一套 CLI 能自称两个版本。
 """
 
 import argparse
@@ -17,7 +21,7 @@ from lra.cli_extensions import CLIExtensions
 from lra.config import CURRENT_VERSION, Config, get_agent_id, validate_project_initialized
 from lra.deps import fix_hint_for, missing_install_hint
 from lra.errors import format_error_display, get_error_with_action
-from lra.locks_manager import LocksManager
+from lra.locks_manager import LocksManager, LockStatus
 from lra.parsers import parse_dependencies, parse_variables
 from lra.quality_checker import QualityChecker
 from lra.records_manager import RecordsManager
@@ -33,8 +37,34 @@ except:
     HAS_SYSTEM_CHECK = False
 
 
-AGENT_GUIDE = """
-LRA v5.4.0 | AI Agent 任务管理 + 质量保障 + Constitution
+def _resolve_cli_version() -> str:
+    """解析 CLI 对外展示的版本号。
+
+    版本号的唯一真相是 pyproject.toml 的 version：
+    - 装成包之后 importlib.metadata 能读到它（打包/安装都会带上 pyproject 的 version）
+    - 直接从源码跑（没装）时读不到，回落到 config.CURRENT_VERSION
+      （它必须与 pyproject.toml 一致，tests/test_issue5_cli_surface.py 守着这条不变量）
+
+    任何异常都回落，不让版本号这种装饰性信息把 CLI 启动搞挂。
+    """
+    try:
+        # 惰性 import：importlib.metadata 在部分 Python 版本里会把 inspect 拉进 import 链，
+        # 若项目目录里有同名文件遮蔽标准库（issue #5 的 shadowed env 场景），
+        # 顶层 import 会让**所有**命令直接挂掉。挪进函数里 + 整体兜住即可。
+        import importlib.metadata
+
+        return importlib.metadata.version("long-run-agent")
+    except Exception:
+        # 包没装、元数据读不到、或环境遮蔽 —— 一律回落到与 pyproject.toml 一致的常量，
+        # 不让「取版本号」这种装饰性动作把命令拖死。
+        return CURRENT_VERSION
+
+
+CLI_VERSION = _resolve_cli_version()
+
+
+AGENT_GUIDE = f"""
+LRA v{CLI_VERSION} | AI Agent 任务管理 + 质量保障 + Constitution
 
 🚀 快速开始
    lra start                           # 智能启动（推荐）
@@ -47,7 +77,7 @@ LRA v5.4.0 | AI Agent 任务管理 + 质量保障 + Constitution
    任务: list | create | show | set | split | decompose | search
    执行: claim | heartbeat | checkpoint | pause | resume | publish
    测试: regression-test | browser-test | quality-check
-   依赖: deps | check-blocked
+   依赖: deps | check | check-blocked
    批量: batch set|delete|claim
    生命周期: skip | cancel | recall | reset
 
@@ -847,15 +877,29 @@ class LRACLI:
             output({"error": "not_initialized"}, json_mode)
             return
 
-        # Get ready tasks
+        # Get ready tasks（顶层任务）
+        # limit 先不传：子任务要并进来之后再一起截断，否则 --limit 会把子任务挤掉
         ready_tasks = self.task_manager.get_ready_tasks(
             locks_manager=self.locks_manager,
             sort=sort,
-            limit=limit,
+            limit=None,
             priority_filter=priority_filter,
             assignee_filter=assignee_filter,
             unassigned_only=unassigned_only,
         )
+
+        # 子任务也算 ready：split 出来的子任务才是真正该干的活，
+        # 只列顶层任务会让 agent 按 ready 找活时漏掉真正的单子。
+        ready_tasks.extend(
+            self._collect_ready_children(
+                priority_filter=priority_filter,
+                assignee_filter=assignee_filter,
+                unassigned_only=unassigned_only,
+            )
+        )
+        ready_tasks = self._sort_ready_tasks(ready_tasks, sort)
+        if limit:
+            ready_tasks = ready_tasks[:limit]
 
         # Get blocked tasks for --explain
         blocked_tasks = []
@@ -920,6 +964,138 @@ class LRACLI:
             self._print_blocked_tasks(blocked_tasks)
 
         print("Run 'lra show <id>' for details.")
+
+    def _collect_ready_children(
+        self,
+        priority_filter: Optional[str] = None,
+        assignee_filter: Optional[str] = None,
+        unassigned_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """收集"已经可以认领"的子任务。
+
+        判定口径与 TaskManager.get_ready_tasks 一致（状态、依赖、锁、过滤条件），
+        唯一区别是去掉了"父任务必须已完成"这道闸门——
+        子任务的放行由锁机制决定（父任务认领后要先 publish），
+        而不是等父任务跑完。
+        """
+        locks = self.locks_manager.get_all_locks()
+
+        # 与 get_ready_tasks 保持同一套状态口径
+        done_statuses = {"completed", "truly_completed", "force_completed"}
+        hidden_from_ready = done_statuses | {"skipped", "cancelled"}
+        dep_satisfied = done_statuses | {"cancelled"}
+
+        children: List[Dict[str, Any]] = []
+        for task in self.task_manager.list_all():
+            parent_id = task.get("parent_id")
+            if not parent_id:
+                continue
+
+            task_id = task.get("id", "")
+            if task.get("status", "pending") in hidden_from_ready:
+                continue
+
+            # 依赖是否满足（与 get_ready_tasks 同口径：cancelled 视为已了结）
+            dependencies = task.get("dependencies", []) or []
+            dependency_type = task.get("dependency_type", "all")
+            blocked_by = []
+            for dep_id in dependencies:
+                dep_task = self.task_manager.get(dep_id)
+                if not dep_task:
+                    blocked_by.append({"id": dep_id, "reason": "task_not_found"})
+                    continue
+                dep_status = dep_task.get("status", "pending")
+                if dep_status not in dep_satisfied:
+                    blocked_by.append(
+                        {
+                            "id": dep_id,
+                            "status": dep_status,
+                            "description": dep_task.get("description", "")[:50],
+                        }
+                    )
+            if dependency_type == "all" and blocked_by:
+                continue
+            if dependency_type == "any" and len(blocked_by) == len(dependencies):
+                continue
+
+            # 父任务被认领但还没 publish：子任务的认领闸门还关着
+            parent_lock = locks.get(parent_id)
+            if (
+                parent_lock
+                and parent_lock.get("status") == LockStatus.CLAIMED
+                and not parent_lock.get("children_published", False)
+            ):
+                continue
+
+            lock = locks.get(task_id)
+            # 父任务锁着子任务：publish 之后才会放行
+            if lock and lock.get("status") == LockStatus.LOCKED_BY_PARENT:
+                continue
+
+            assignee = None
+            if lock and lock.get("status") == LockStatus.CLAIMED:
+                session_id = lock.get("session_id", "")
+                if "_" in session_id:
+                    parts = session_id.split("_")
+                    if session_id.split("_")[0] == task_id and len(parts) >= 3:
+                        assignee = "_".join(parts[1:3])
+                    else:
+                        assignee = session_id
+                else:
+                    assignee = session_id
+                # 别人占着的活不算 ready（除非就是要看自己名下的）
+                if not self.locks_manager._check_orphan(lock):
+                    if assignee_filter:
+                        if assignee_filter not in session_id:
+                            continue
+                    elif unassigned_only:
+                        continue
+
+            if priority_filter and task.get("priority") != priority_filter:
+                continue
+            if assignee_filter and assignee != assignee_filter:
+                continue
+            if unassigned_only and assignee is not None:
+                continue
+
+            children.append(
+                {
+                    "id": task_id,
+                    "title": task.get("description", ""),
+                    "priority": task.get("priority", "P1"),
+                    "status": task.get("status", "pending"),
+                    "parent_id": parent_id,
+                    "blocked_by": blocked_by if blocked_by else None,
+                    "assignee": assignee,
+                }
+            )
+
+        return children
+
+    @staticmethod
+    def _sort_ready_tasks(tasks: List[Dict[str, Any]], sort: str) -> List[Dict[str, Any]]:
+        """ready 列表排序（顶层 + 子任务合并后要重新排一次）。"""
+
+        def task_number(task_id: str) -> int:
+            parts = task_id.split("_")
+            if len(parts) >= 2:
+                try:
+                    return int(parts[-1])
+                except ValueError:
+                    pass
+            return 999
+
+        if sort == "oldest":
+            tasks.sort(key=lambda t: (task_number(t.get("id", "")), t.get("id", "")))
+        else:
+            priority_order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+            tasks.sort(
+                key=lambda t: (
+                    priority_order.get(t.get("priority", "P1"), 1),
+                    t.get("id", ""),
+                )
+            )
+        return tasks
 
     def _print_blocked_tasks(self, blocked_tasks: List[Dict[str, Any]]):
         """Print blocked tasks with reasons."""
@@ -1213,7 +1389,7 @@ class LRACLI:
             return
 
         # ID 重复时明确报错：静默命中其中一条会让 worker 拿到别的任务书
-        task, lookup_err = self.task_manager.get_unique(task_id)
+        raw_task, lookup_err = self.task_manager.get_unique(task_id)
         if lookup_err:
             self._report_lookup_error(task_id, lookup_err, json_mode)
             return
@@ -1222,6 +1398,13 @@ class LRACLI:
         if not task:
             output({"error": "not_found"}, json_mode)
             return
+
+        # 任务规格（requirements / acceptance / deliverables）：create / split 时写进
+        # tasks[].variables，可 show 之前根本不输出——agent 只拿到一句 desc，
+        # 对不上验收标准，规格等于白写。没有规格就不加这个 key，不塞空对象。
+        variables = (raw_task or {}).get("variables") or {}
+        if variables:
+            task["variables"] = variables
 
         lock = self.locks_manager.get_lock(task_id)
         if lock:
@@ -1269,8 +1452,31 @@ class LRACLI:
             if ralph_state and ralph_state.get("iteration", 0) > 0:
                 self._display_iteration_guidance(task_id, task)
             self._display_ralph_loop_status(task_id, ralph_state)
+            if variables:
+                # 规格单独排版：混在 key: value 的裸 dump 里没人读得下去
+                task.pop("variables", None)
+                self._display_task_spec(variables)
 
         output(task, json_mode)
+
+    def _display_task_spec(self, variables: Dict[str, Any]):
+        """打印任务规格（requirements / acceptance / deliverables / design）。
+
+        规格常是多行文本，塞进 key: value 的裸 dump 里读不下去，
+        所以单独排版成一块——agent 靠它判断"这活儿要做成什么样"。
+        """
+        print("\n📋 任务规格:")
+        for key, value in variables.items():
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            print(f"   {key}:")
+            if isinstance(value, list):
+                for item in value:
+                    print(f"     - {item}")
+            else:
+                for line in str(value).splitlines():
+                    print(f"     {line}")
+        print()
 
     def _report_lookup_error(self, task_id: str, lookup_err: str, json_mode: bool = False):
         """
@@ -2053,7 +2259,8 @@ class LRACLI:
                     },
                     json_mode,
                 )
-                return
+                # 退出码非 0：任务不可认领是个错误，agent 靠退出码才知道要先去填任务书
+                sys.exit(1)
 
             print("⚠️ 任务尚未填充详情，无法认领\n")
             print("📝 请先编辑任务文件补充以下内容:\n")
@@ -2078,14 +2285,141 @@ class LRACLI:
                 print()
 
             print(f"💡 提示: 填写完成后再次执行 lra claim {task_id} 即可")
-            return
+            # 退出码非 0：与 JSON 分支保持一致
+            sys.exit(1)
 
         success, result = self.locks_manager.claim(task_id)
         output(result if success else {"error": "claim_failed", "detail": result}, json_mode)
 
     def cmd_publish(self, task_id: str, json_mode: bool = False):
+        """发布父任务的子任务：把子任务放出来，让它们可以被认领。
+
+        语义（issue #5 问的就是这个）：
+        - publish 只动锁，不改任务状态：子任务本来就是 pending，pending 就是"待认领"
+        - 真正生效的是两件事：
+          1) 释放父任务对子任务的 LOCKED_BY_PARENT 锁
+          2) 在父任务锁上标记 children_published，打开子任务的认领闸门
+             （父任务被认领时，子任务本来是 claim 不掉的）
+        - 前置条件：父任务必须已被认领。没认领就没有"父任务锁着子任务"这回事。
+        - 以前只报一句 "released N children"，N=0 时完全看不出到底发生了什么，
+          所以这里逐个列出子任务发布前后的可认领状态。
+        """
+        if not self._check_project():
+            output({"error": "not_initialized"}, json_mode)
+            return
+
+        task = self.task_manager.get(task_id)
+        if not task:
+            output({"error": "not_found", "task_id": task_id}, json_mode)
+            # 退出码非 0：agent 靠退出码判断这次 publish 有没有生效
+            sys.exit(1)
+
+        children = self.task_manager.get_children(task_id)
+        lock = self.locks_manager.get_lock(task_id)
+        if not lock or lock.get("status") != LockStatus.CLAIMED:
+            # 没被认领就没有可释放的子任务锁，如实说清楚，别报 ok
+            payload = {
+                "ok": False,
+                "error": "not_claimed",
+                "task_id": task_id,
+                "message": "not_claimed",
+                "detail": f"{task_id} 未被认领，没有子任务锁可以释放",
+                "hint": f"先认领父任务: lra claim {task_id}",
+            }
+            if json_mode:
+                output(payload, json_mode)
+            else:
+                print(f"❌ {payload['detail']}")
+                print(f"   {payload['hint']}")
+            # 退出码非 0：agent 靠退出码判断这次 publish 有没有生效
+            #   （与新增的 deps add / check 口径一致；老的 claim / set 仍保持 exit 0 的历史行为）
+            sys.exit(1)
+
+        # 发布前先记下子任务的状态：发布后要能说清"到底改了什么"
+        before = {}
+        for child in children:
+            child_id = child.get("id", "")
+            child_lock = self.locks_manager.get_lock(child_id)
+            before[child_id] = {
+                "lock_status": child_lock.get("status") if child_lock else None,
+                "claimable": self.locks_manager.can_claim(child_id)[0],
+            }
+
         success, msg = self.locks_manager.publish_children(task_id)
-        output({"ok": success, "message": msg}, json_mode)
+        if not success:
+            output({"ok": False, "error": msg, "task_id": task_id}, json_mode)
+            return
+
+        released = 0
+        newly_claimable = 0
+        already_claimable = 0
+        details = []
+        for child in children:
+            child_id = child.get("id", "")
+            child_lock = self.locks_manager.get_lock(child_id)
+            lock_status = child_lock.get("status") if child_lock else None
+            if (
+                before[child_id]["lock_status"] == LockStatus.LOCKED_BY_PARENT
+                and lock_status != LockStatus.LOCKED_BY_PARENT
+            ):
+                released += 1
+            can_claim, reason = self.locks_manager.can_claim(child_id)
+            if can_claim and not before[child_id]["claimable"]:
+                newly_claimable += 1
+            elif can_claim:
+                already_claimable += 1
+            details.append(
+                {
+                    "id": child_id,
+                    "status": child.get("status", "pending"),
+                    "lock_status": lock_status,
+                    "claimable": can_claim,
+                    "reason": reason,
+                }
+            )
+
+        if not children:
+            message = f"{task_id} 没有子任务，无需发布"
+        elif released == 0 and newly_claimable == 0:
+            # 重复 publish：子任务早就放出来了，别再报一个让人困惑的 0
+            message = (
+                f"{task_id} 的 {len(children)} 个子任务状态没变"
+                f"（{already_claimable} 个可认领），本次没有新的释放"
+            )
+        else:
+            message = (
+                f"已发布 {len(children)} 个子任务：{released} 个解除父锁，"
+                f"{newly_claimable} 个变为可认领（子任务状态仍是 pending，pending 就是待认领）"
+            )
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "task_id": task_id,
+                    "released": released,
+                    "newly_claimable": newly_claimable,
+                    "already_claimable": already_claimable,
+                    "children": details,
+                    "message": message,
+                },
+                json_mode,
+            )
+            return
+
+        if not children:
+            print(f"ℹ️ {message}")
+            print(f"   提示: lra split {task_id} --plan '[{{\"desc\": \"...\"}}]' 可以拆出子任务")
+            return
+
+        print(f"✅ {message}")
+        for detail in details:
+            if detail["claimable"]:
+                mark = "可认领"
+            else:
+                mark = f"暂不可认领（{detail['reason']}）"
+            print(f"   - {detail['id']}: {detail['status']} → {mark}")
+        print("   下一步: lra ready  # 看可认领的活，lra claim <子任务> 认领")
 
     def cmd_skip(self, task_id: str, reason: str = "", json_mode: bool = False):
         """跳过任务：暂时不做，隐藏出 ready，可 lra recall 召回。"""
@@ -2404,6 +2738,262 @@ class LRACLI:
                 },
                 json_mode,
             )
+
+    def cmd_deps_command(
+        self, args_list: List[str], dependents: bool = False, json_mode: bool = False
+    ):
+        """deps 子命令分发。
+
+        兼容三种形态（位置参数用 nargs="*" 收，才能同时吃下这三种）：
+          lra deps <task_id>                    查看依赖
+          lra deps <task_id> --dependents       查看谁依赖它
+          lra deps add <child> <parent>         child 依赖 parent
+          lra deps remove <child> <parent>      解除依赖
+        """
+        if not args_list:
+            print(
+                "用法: lra deps <task_id> | lra deps add <child> <parent> "
+                "| lra deps remove <child> <parent>"
+            )
+            sys.exit(1)
+
+        action = args_list[0]
+        if action in ("add", "remove"):
+            if len(args_list) != 3:
+                print(f"❌ 用法: lra deps {action} <child> <parent>")
+                sys.exit(1)
+            if action == "add":
+                self.cmd_deps_add(args_list[1], args_list[2], json_mode)
+            else:
+                self.cmd_deps_remove(args_list[1], args_list[2], json_mode)
+            return
+
+        if len(args_list) != 1:
+            print("❌ 用法: lra deps <task_id>")
+            sys.exit(1)
+
+        self.cmd_deps(args_list[0], dependents, json_mode)
+
+    def cmd_deps_add(self, child_id: str, parent_id: str, json_mode: bool = False):
+        """给子任务添加依赖：child 依赖 parent"""
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        success, msg = self.task_manager.add_dependency(child_id, parent_id)
+        if not success:
+            if json_mode:
+                output({"ok": False, "error": msg, "child": child_id, "parent": parent_id}, True)
+            else:
+                print(f"❌ {self._deps_error_message(msg, child_id, parent_id)}")
+            sys.exit(1)
+
+        task = self.task_manager.get(child_id) or {}
+        dependencies = task.get("dependencies", [])
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "child": child_id,
+                    "parent": parent_id,
+                    "dependencies": dependencies,
+                    "status": task.get("status"),
+                },
+                True,
+            )
+            return
+
+        print(f"✅ 已添加依赖：{child_id} 依赖 {parent_id}")
+        print(f"   {child_id} 当前依赖：{', '.join(dependencies) if dependencies else '无'}")
+        if task.get("status") == "blocked":
+            print(f"   ⚠️  {parent_id} 尚未完成，{child_id} 已置为 blocked（不可认领）")
+
+    def cmd_deps_remove(self, child_id: str, parent_id: str, json_mode: bool = False):
+        """删除依赖：child 不再依赖 parent"""
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        success, msg = self.task_manager.remove_dependency(child_id, parent_id)
+        if not success:
+            if json_mode:
+                output({"ok": False, "error": msg, "child": child_id, "parent": parent_id}, True)
+            else:
+                print(f"❌ {self._deps_error_message(msg, child_id, parent_id)}")
+            sys.exit(1)
+
+        task = self.task_manager.get(child_id) or {}
+        dependencies = task.get("dependencies", [])
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "child": child_id,
+                    "parent": parent_id,
+                    "dependencies": dependencies,
+                    "status": task.get("status"),
+                },
+                True,
+            )
+            return
+
+        print(f"✅ 已删除依赖：{child_id} 不再依赖 {parent_id}")
+        print(f"   {child_id} 当前依赖：{', '.join(dependencies) if dependencies else '无'}")
+        if task.get("status") not in ("blocked",):
+            print(f"   {child_id} 当前状态：{task.get('status')}")
+
+    @staticmethod
+    def _deps_error_message(msg: str, child_id: str, parent_id: str) -> str:
+        """把 task_manager 的错误码翻译成人话"""
+        if msg.startswith("cycle_dependency:"):
+            return f"会形成循环依赖：{msg.split(':', 1)[1]}"
+        if msg == "child_not_found":
+            return f"任务不存在：{child_id}"
+        if msg == "parent_not_found":
+            return f"任务不存在：{parent_id}"
+        if msg == "self_dependency":
+            return "任务不能依赖自己"
+        if msg == "dependency_exists":
+            return f"依赖已存在：{child_id} 已经依赖 {parent_id}"
+        if msg == "dependency_not_found":
+            return f"依赖不存在：{child_id} 没有依赖 {parent_id}"
+        if msg == "save_failed":
+            return "写入 task_list.json 失败"
+        if msg == "not_initialized":
+            return "项目未初始化，请先运行 lra init"
+        return msg
+
+    def cmd_check(self, task_id: str, json_mode: bool = False):
+        """跑质量门控（Constitution 门控 + 模板质量门控）。
+
+        口径与 lra set <id> completed 一致：
+        - Constitution 门控：同一份 _validate_constitution 求值
+        - 模板质量门控：set completed 之后紧接着跑的就是 check_quality_by_template
+
+        退出码非 0 表示"现在标 completed 过不去"——agent 靠退出码决定是修还是标。
+        """
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        task, lookup_err = self.task_manager.get_unique(task_id)
+        if lookup_err:
+            self._report_lookup_error(task_id, lookup_err, json_mode)
+            sys.exit(1)
+        if not task:
+            if json_mode:
+                output({"error": "not_found", "task_id": task_id}, True)
+            else:
+                print(f"❌ 任务不存在：{task_id}")
+            sys.exit(1)
+
+        template = task.get("template", "task")
+
+        # Constitution 门控：与 set completed 同一份求值
+        constitution = self.task_manager.evaluate_constitution_gate(task_id)
+
+        # 模板质量门控：set completed 之后紧接着跑的就是这一套
+        try:
+            quality = QualityChecker().check_quality_by_template(task_id, template)
+        except Exception as e:
+            quality = {
+                "score": 0,
+                "max_score": 100,
+                "checks": [],
+                "failed_required": [],
+                "issues": [{"message": f"质量检查异常: {e}"}],
+                "error": str(e),
+            }
+
+        constitution_passed = bool(constitution.get("passed"))
+        constitution_enforced = bool(constitution.get("enforced"))
+        failed_required = quality.get("failed_required", [])
+
+        # 退出码口径：
+        # - Constitution 未过且 enforcement=enabled → set completed 会被拦下来
+        # - required 质量门控未过 → set completed 之后任务会被打回 optimizing，
+        #   等于"这次完成不算数"，agent 应当去 optimizing 修
+        constitution_ok = constitution_passed or not constitution_enforced
+        quality_ok = not failed_required
+        passed = constitution_ok and quality_ok
+
+        report = {
+            "ok": passed,
+            "task_id": task_id,
+            "template": template,
+            "passed": passed,
+            "constitution": {
+                "passed": constitution_passed,
+                "enforced": constitution_enforced,
+                "enforcement": constitution.get("enforcement", "disabled"),
+                "gates": constitution.get("gate_results", []),
+                "failures": constitution.get("failures", []),
+                "warnings": constitution.get("warnings", []),
+            },
+            "quality": {
+                "score": quality.get("score", 0),
+                "max_score": quality.get("max_score", 100),
+                "checks": quality.get("checks", []),
+                "failed_required": failed_required,
+            },
+        }
+
+        if json_mode:
+            output(report, True)
+        else:
+            self._print_check_report(report)
+
+        if not passed:
+            sys.exit(1)
+
+    def _print_check_report(self, report: Dict[str, Any]):
+        """打印可读的门控报告：哪些门控过了、哪些没过、为什么"""
+        print(f"🔍 质量门控检查: {report['task_id']}（模板: {report['template']}）\n")
+
+        constitution = report["constitution"]
+        print("Constitution 门控:")
+        gates = constitution.get("gates", [])
+        if not gates:
+            print("   （没有可求值的门控）")
+        for gate in gates:
+            mark = "✅" if gate.get("passed") else "❌"
+            required = "" if gate.get("required", True) else "（非必需）"
+            name = gate.get("gate_name", "unnamed")
+            print(f"   {mark} {name}{required}: {gate.get('message', '')}")
+        if not constitution.get("enforced"):
+            print(
+                "   ⚠️ Constitution 强制执行未开启"
+                f"（constitution.enforcement={constitution.get('enforcement')}）："
+                "本节仅供参考，lra set <id> completed 不会因此被拦截"
+            )
+        print()
+
+        quality = report["quality"]
+        print(f"质量门控（得分 {quality.get('score', 0)}/{quality.get('max_score', 100)}）:")
+        for check in quality.get("checks", []):
+            mark = "✅" if check.get("passed") else "❌"
+            required = "（必需）" if check.get("required") else "（非必需）"
+            check_type = check.get("type", "unknown")
+            print(f"   {mark} {check_type}{required} 得分 {check.get('score', 0)}")
+            for issue in check.get("issues", [])[:3]:
+                print(f"       - {issue.get('message', issue)}")
+        print()
+
+        if report.get("passed"):
+            print("✅ 结论: 通过 —— 可以标记 completed")
+        else:
+            print("❌ 结论: 未通过 —— 先修问题，或 lra set <id> optimizing 进入优化循环")
 
     def cmd_check_blocked(self, json_mode: bool = False):
         """检查并解锁 blocked 任务"""
@@ -3650,7 +4240,7 @@ def main():
             pass
 
     parser = argparse.ArgumentParser(
-        description="LRA v5.4.0 - AI Agent Task Manager with Quality Assurance",
+        description=f"LRA v{CLI_VERSION} - AI Agent Task Manager with Quality Assurance",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=AGENT_GUIDE,
     )
@@ -3720,7 +4310,18 @@ def main():
     list_p.add_argument("--compact", action="store_true", help="Compact output")
 
     # ready
-    ready_p = subparsers.add_parser("ready", help="Show tasks ready to work on")
+    ready_p = subparsers.add_parser(
+        "ready",
+        help="Show tasks ready to work on",
+        description=(
+            "列出可以开工的任务。\n"
+            "\n"
+            "包含顶层任务和已经可以认领的子任务（split 出来的才是真正该干的活）。\n"
+            "子任务还在等父任务放行时不会出现在这里：父任务被认领后要先 lra publish，\n"
+            "或者父任务先跑完。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ready_p.add_argument("--json", action="store_true", help="JSON output")
     ready_p.add_argument("-n", "--limit", type=int, default=None, help="Max tasks to show")
     ready_p.add_argument(
@@ -3920,7 +4521,33 @@ Recommended workflow:
     subparsers.add_parser("claim", help="Claim task").add_argument("task_id")
 
     # publish
-    subparsers.add_parser("publish", help="Publish children").add_argument("task_id")
+    publish_p = subparsers.add_parser(
+        "publish",
+        help="发布子任务（释放父任务对子任务的锁）",
+        description=(
+            "发布父任务的子任务，让它们可以被认领。\n"
+            "\n"
+            "publish 只动锁，不改任务状态：子任务本来就是 pending，pending 就是『待认领』。\n"
+            "真正生效的是两件事：\n"
+            "  1) 释放父任务对子任务的 LOCKED_BY_PARENT 锁\n"
+            "  2) 在父任务锁上标记 children_published，打开子任务的认领闸门\n"
+            "     （父任务被认领时，子任务本来是 claim 不掉的）\n"
+            "\n"
+            "前置条件：父任务必须先被认领（lra claim <父任务>），否则报错并提示。\n"
+            "输出会逐个列出子任务发布后的状态与可认领性。\n"
+            "\n"
+            "示例:\n"
+            "  lra claim task_001     # 先认领父任务\n"
+            "  lra publish task_001   # 放子任务出来\n"
+            "  lra ready              # 子任务出现在 ready 里\n"
+            "  lra claim task_001_01  # 认领子任务"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    publish_p.add_argument("task_id", help="父任务 ID")
+    publish_p.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="JSON 输出"
+    )
 
     # pause
     pause_p = subparsers.add_parser("pause", help="Pause task")
@@ -3974,11 +4601,29 @@ Recommended workflow:
     subparsers.add_parser("version", help="Show version")
 
     # deps
-    deps_p = subparsers.add_parser("deps", help="View task dependencies")
-    deps_p.add_argument("task_id")
+    deps_p = subparsers.add_parser(
+        "deps",
+        help="View or edit task dependencies",
+        # RawDescription：epilog 里的换行要原样保留，默认 formatter 会把它压成一行
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "用法:\n"
+            "  lra deps <task_id>                    查看依赖\n"
+            "  lra deps <task_id> --dependents       查看谁依赖它\n"
+            "  lra deps add <child> <parent>         child 依赖 parent\n"
+            "  lra deps remove <child> <parent>      解除依赖"
+        ),
+    )
+    # 位置参数用 nargs="*"：既兼容旧的 lra deps <task_id>，
+    # 也能吃下 add / remove 的两个 id（argparse 的子命令写法会把旧形态吃掉）
+    deps_p.add_argument("deps_args", nargs="*", metavar="TASK_ID")
     deps_p.add_argument(
         "--dependents", action="store_true", help="Show tasks that depend on this task"
     )
+
+    # check
+    check_p = subparsers.add_parser("check", help="Run quality gates for a task")
+    check_p.add_argument("task_id")
 
     # check-blocked
     subparsers.add_parser("check-blocked", help="Check and unblock blocked tasks")
@@ -4315,9 +4960,11 @@ Examples:
     elif args.command == "guide":
         print(AGENT_GUIDE)
     elif args.command == "version":
-        output({"version": CURRENT_VERSION}, json_mode)
+        output({"version": CLI_VERSION}, json_mode)
     elif args.command == "deps":
-        cli.cmd_deps(args.task_id, args.dependents, json_mode)
+        cli.cmd_deps_command(args.deps_args, args.dependents, json_mode)
+    elif args.command == "check":
+        cli.cmd_check(args.task_id, json_mode)
     elif args.command == "check-blocked":
         cli.cmd_check_blocked(json_mode)
     elif args.command == "set-priority":

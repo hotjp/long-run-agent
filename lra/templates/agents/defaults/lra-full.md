@@ -62,6 +62,7 @@ lra checkpoint <id> --note "进度"  # 保存检查点
 # 依赖管理
 lra deps <id>         # 查看依赖
 lra deps add <child> <parent>  # 添加依赖
+lra deps remove <child> <parent>  # 删除依赖
 
 # 其他
 lra doctor             # 健康检查

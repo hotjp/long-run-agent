@@ -206,6 +206,17 @@ class TaskManager:
 
     def _detect_cycle(self, dependencies: List[str]) -> Tuple[bool, List[str]]:
         """DFS 检测循环依赖"""
+        return self._detect_cycle_with(dependencies, None)
+
+    def _detect_cycle_with(
+        self, dependencies: List[str], extra_edges: Optional[Dict[str, List[str]]] = None
+    ) -> Tuple[bool, List[str]]:
+        """DFS 检测循环依赖。
+
+        extra_edges: 额外的依赖边（节点 → 依赖列表），用于检测"还没落盘"的边。
+        extra_edges 里的节点用给定的依赖列表，覆盖 task_list 里记录的依赖——
+        lra deps add 必须在写入前就判断"加上这条边会不会成环"。
+        """
         visited = set()
         rec_stack = set()
         path = []
@@ -215,16 +226,13 @@ class TaskManager:
             rec_stack.add(node)
             path.append(node)
 
-            task = self.get(node)
-            if task:
-                deps = task.get("dependencies", [])
-                for dep in deps:
-                    if dep not in visited:
-                        if dfs(dep):
-                            return True
-                    elif dep in rec_stack:
-                        path.append(dep)
+            for dep in self._deps_of(node, extra_edges):
+                if dep not in visited:
+                    if dfs(dep):
                         return True
+                elif dep in rec_stack:
+                    path.append(dep)
+                    return True
 
             path.pop()
             rec_stack.remove(node)
@@ -235,6 +243,103 @@ class TaskManager:
                 if dfs(dep):
                     return True, path
         return False, []
+
+    def _deps_of(self, node: str, extra_edges: Optional[Dict[str, List[str]]] = None) -> List[str]:
+        """取节点的依赖列表：extra_edges 优先（用于检测尚未落盘的边）"""
+        if extra_edges and node in extra_edges:
+            return extra_edges[node]
+        task = self.get(node)
+        return task.get("dependencies", []) if task else []
+
+    @staticmethod
+    def _find_task(tasks: List[Dict[str, Any]], task_id: str) -> Optional[Dict[str, Any]]:
+        """在已加载的任务列表里找任务（改一条依赖不用反复读盘）"""
+        for t in tasks:
+            if t.get("id") == task_id:
+                return t
+        return None
+
+    def add_dependency(self, child_id: str, parent_id: str) -> Tuple[bool, str]:
+        """给子任务增加一条依赖：child 依赖 parent。
+
+        依赖方向与 lra create --dependencies 一致（dependencies 存"我要等谁"）。
+        返回 (是否成功, 错误码或 "added")。
+        """
+        data = self._load()
+        if not data:
+            return False, "not_initialized"
+
+        tasks = data.get("tasks", [])
+        child = self._find_task(tasks, child_id)
+        if not child:
+            return False, "child_not_found"
+        if not self._find_task(tasks, parent_id):
+            return False, "parent_not_found"
+        if child_id == parent_id:
+            return False, "self_dependency"
+
+        dependencies = list(child.get("dependencies", []))
+        if parent_id in dependencies:
+            return False, "dependency_exists"
+
+        new_dependencies = dependencies + [parent_id]
+
+        # 环检测：把"即将写入"的边一起算进去，口径与创建任务时一致
+        has_cycle, path = self._detect_cycle_with(
+            [child_id], extra_edges={child_id: new_dependencies}
+        )
+        if has_cycle:
+            return False, "cycle_dependency:" + " -> ".join(path)
+
+        child["dependencies"] = new_dependencies
+        child["updated_at"] = datetime.now().isoformat()
+
+        # 依赖没满足就不能被认领：与 lra create 时置为 blocked 的口径一致
+        dependency_type = child.get("dependency_type", "all")
+        if not self._check_dependencies_satisfied(new_dependencies, dependency_type):
+            initial_status = self._get_initial_status(child.get("template", "task"))
+            if child.get("status") == initial_status:
+                child["status"] = "blocked"
+
+        # 写盘走 SafeJson（临时文件 + fsync + rename），中途崩溃不会写坏 task_list
+        if not self._save(data):
+            return False, "save_failed"
+
+        return True, "added"
+
+    def remove_dependency(self, child_id: str, parent_id: str) -> Tuple[bool, str]:
+        """删除一条依赖：child 不再依赖 parent。
+
+        返回 (是否成功, 错误码或 "removed")。
+        """
+        data = self._load()
+        if not data:
+            return False, "not_initialized"
+
+        tasks = data.get("tasks", [])
+        child = self._find_task(tasks, child_id)
+        if not child:
+            return False, "child_not_found"
+
+        dependencies = list(child.get("dependencies", []))
+        if parent_id not in dependencies:
+            return False, "dependency_not_found"
+
+        new_dependencies = [d for d in dependencies if d != parent_id]
+        child["dependencies"] = new_dependencies
+        child["updated_at"] = datetime.now().isoformat()
+
+        # 依赖都满足了就把 blocked 的任务放回初始状态（重新可认领）
+        dependency_type = child.get("dependency_type", "all")
+        if child.get("status") == "blocked" and self._check_dependencies_satisfied(
+            new_dependencies, dependency_type
+        ):
+            child["status"] = self._get_initial_status(child.get("template", "task"))
+
+        if not self._save(data):
+            return False, "save_failed"
+
+        return True, "removed"
 
     def _existing_task_ids(self, data: Dict[str, Any]) -> set:
         """task_list 中已被占用的任务 ID"""
@@ -776,6 +881,36 @@ class TaskManager:
             # Constitution验证异常，默认通过（避免阻塞）
             print(f"⚠️  Constitution验证异常: {e}")
             return {"passed": True, "failures": [], "warnings": [f"Constitution验证异常: {e}"]}
+
+    def evaluate_constitution_gate(
+        self, task_id: str, check_non_negotiable_only: bool = False
+    ) -> Dict[str, Any]:
+        """公开的 Constitution 门控求值入口。
+
+        lra set <id> completed 与 lra check <id> 必须走同一套求值，
+        否则 agent 会撞上"check 说过了、set 却拦下来"的自相矛盾。
+        enforcement=disabled 时 set completed 根本不拦，这里也只报告不判失败。
+        """
+        task = self.get(task_id)
+        if not task:
+            return {
+                "passed": False,
+                "failures": ["task_not_found"],
+                "warnings": [],
+                "gate_results": [],
+                "enforcement": "disabled",
+                "enforced": False,
+            }
+
+        config = self._load_config()
+        enforcement = config.get("constitution", {}).get("enforcement", "disabled")
+
+        result = self._validate_constitution(
+            task_id, task, task.get("template", "task"), check_non_negotiable_only
+        )
+        result["enforcement"] = enforcement
+        result["enforced"] = enforcement == "enabled"
+        return result
 
     def _is_final_status(self, task: Dict[str, Any], status: str) -> bool:
         """判断是否为终态"""
