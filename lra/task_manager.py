@@ -4,15 +4,68 @@
 v3.5 - 支持 Ralph Loop 状态跟踪
 """
 
+import functools
 import json
 import os
 import re
 import subprocess
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from lra.config import Config, SafeJson, get_agent_id
 from lra.template_manager import TemplateManager
+
+# 公开 API 只接受这两种依赖聚合方式。
+# 其他值过去会同时跳过 get_ready_tasks 的 all/any 分支 → 依赖过滤被直接绕过。
+VALID_DEPENDENCY_TYPES = frozenset({"all", "any"})
+
+# 作为依赖时算"已了结"的状态。
+# cancelled 视为依赖已了结（取消解锁下游）；skipped 不算。
+DEP_SATISFIED_STATUSES = frozenset(
+    {"completed", "truly_completed", "force_completed", "success", "finalized", "done", "cancelled"}
+)
+
+# task_list 的跨进程锁。
+#
+# 同一个进程里可能有多个 TaskManager 实例（CLI 内部、LocksManager、测试），
+# 它们必须复用同一个 FileLock 对象，否则同进程内会自己把自己锁死。
+# 跨进程则交给 filelock（POSIX 下是 flock）负责。
+_TASK_LIST_LOCKS: Dict[str, Any] = {}
+_TASK_LIST_LOCKS_GUARD = threading.Lock()
+
+
+def _get_task_list_lock(path: str):
+    key = os.path.abspath(path)
+    with _TASK_LIST_LOCKS_GUARD:
+        lock = _TASK_LIST_LOCKS.get(key)
+        if lock is None:
+            from lra.config import _import_filelock
+
+            os.makedirs(os.path.dirname(key) or ".", exist_ok=True)
+            lock = _import_filelock()(key + ".lock")
+            _TASK_LIST_LOCKS[key] = lock
+        return lock
+
+
+def _write_transaction(method):
+    """把整个读-改-写过程放进同一把跨进程文件锁。
+
+    只给 _save 加锁不够：读发生在锁外时，两个进程会各自基于旧快照写入，
+    后写者覆盖前者（丢更新 / 丢依赖 / 分配重复 ID）。这里锁住方法全程，
+    并复用进程内锁对象保证嵌套调用可重入。
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        lock = _get_task_list_lock(self.task_list_path)
+        lock.acquire()
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            lock.release()
+
+    return wrapper
 
 
 class TaskManager:
@@ -34,6 +87,7 @@ class TaskManager:
     def _save(self, data: Dict[str, Any]) -> bool:
         return SafeJson.write(self.task_list_path, data)
 
+    @_write_transaction
     def init_project(self, name: str, template: str) -> Tuple[bool, str]:
         Config.ensure_dirs()
 
@@ -43,14 +97,16 @@ class TaskManager:
             "version": "3.4.0",
             "default_template": template,
         }
-        SafeJson.write(Config.get_config_path(), config)
+        if not SafeJson.write(Config.get_config_path(), config):
+            return False, "save_failed"
 
         task_list = {
             "project_name": name,
             "created_at": datetime.now().isoformat(),
             "tasks": [],
         }
-        self._save(task_list)
+        if not self._save(task_list):
+            return False, "save_failed"
         return True, "initialized"
 
     def get_default_template(self) -> str:
@@ -60,6 +116,7 @@ class TaskManager:
             return "task"
         return config.get("default_template", "task")
 
+    @_write_transaction
     def create(
         self,
         description: str,
@@ -76,6 +133,22 @@ class TaskManager:
         data = self._load()
         if not data:
             return False, {"error": "not_initialized"}
+
+        # 入参校验必须发生在任何副作用（系统预检、建任务书）之前。
+        # 非法 dependency_type 会让 get_ready_tasks 的两个分支都不命中 → 依赖被绕过。
+        if dependency_type not in VALID_DEPENDENCY_TYPES:
+            return False, {
+                "error": "invalid_dependency_type",
+                "dependency_type": dependency_type,
+                "allowed": sorted(VALID_DEPENDENCY_TYPES),
+            }
+
+        # 依赖必须指向真实存在的任务；过去缺失依赖在创建时被当成"已满足"，
+        # 而 get_ready_tasks 又把它当阻塞，两个入口给出相反结论。
+        if dependencies:
+            missing = self._find_missing_dependencies(dependencies, data.get("tasks", []))
+            if missing:
+                return False, {"error": "dependency_not_found", "missing": missing}
 
         # v3.3.0: 检查系统预检（除非跳过）
         if not skip_system_check:
@@ -259,10 +332,66 @@ class TaskManager:
                 return t
         return None
 
-    def add_dependency(self, child_id: str, parent_id: str) -> Tuple[bool, str]:
+    @classmethod
+    def _find_missing_dependencies(
+        cls, dependencies: List[str], tasks: List[Dict[str, Any]]
+    ) -> List[str]:
+        """返回 dependencies 中不存在于任务列表里的 ID（保持原顺序）"""
+        missing = []
+        for dep_id in dependencies:
+            if cls._find_task(tasks, dep_id) is None:
+                missing.append(dep_id)
+        return missing
+
+    @staticmethod
+    def _blocking_dependencies(
+        task: Dict[str, Any], tasks: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """返回真正阻塞 task 的依赖列表。
+
+        与 get_ready_tasks / get_blocked_tasks / get_context 共用同一口径：
+        - 缺失的依赖一定阻塞（fail-closed），不能被当成已满足；
+        - cancelled 视为已了结，skipped 不算；
+        - 非法 dependency_type 按 "all" 处理（宁可挡住，不被绕过）。
+        """
+        dependencies = task.get("dependencies") or []
+        if not dependencies:
+            return []
+
+        dependency_type = task.get("dependency_type", "all")
+        if dependency_type not in VALID_DEPENDENCY_TYPES:
+            dependency_type = "all"
+
+        blocking: List[Dict[str, Any]] = []
+        for dep_id in dependencies:
+            dep_task = TaskManager._find_task(tasks, dep_id)
+            if not dep_task:
+                blocking.append({"id": dep_id, "reason": "task_not_found"})
+                continue
+
+            dep_status = dep_task.get("status", "pending")
+            if dep_status not in DEP_SATISFIED_STATUSES:
+                blocking.append(
+                    {
+                        "id": dep_id,
+                        "status": dep_status,
+                        "description": dep_task.get("description", "")[:50],
+                    }
+                )
+
+        # "any"：只要有一条已满足就不再阻塞；全部未满足才阻塞。
+        if dependency_type == "any" and len(blocking) < len(dependencies):
+            return []
+        return blocking
+
+    @_write_transaction
+    def add_dependency(
+        self, child_id: str, parent_id: str, dependency_type: Optional[str] = None
+    ) -> Tuple[bool, str]:
         """给子任务增加一条依赖：child 依赖 parent。
 
         依赖方向与 lra create --dependencies 一致（dependencies 存"我要等谁"）。
+        dependency_type 为空时沿用 child 现有设置；显式传入时必须合法。
         返回 (是否成功, 错误码或 "added")。
         """
         data = self._load()
@@ -278,6 +407,11 @@ class TaskManager:
         if child_id == parent_id:
             return False, "self_dependency"
 
+        if dependency_type is None:
+            dependency_type = child.get("dependency_type", "all")
+        if dependency_type not in VALID_DEPENDENCY_TYPES:
+            return False, f"invalid_dependency_type:{dependency_type}"
+
         dependencies = list(child.get("dependencies", []))
         if parent_id in dependencies:
             return False, "dependency_exists"
@@ -292,11 +426,11 @@ class TaskManager:
             return False, "cycle_dependency:" + " -> ".join(path)
 
         child["dependencies"] = new_dependencies
+        child["dependency_type"] = dependency_type
         child["updated_at"] = datetime.now().isoformat()
 
         # 依赖没满足就不能被认领：与 lra create 时置为 blocked 的口径一致
-        dependency_type = child.get("dependency_type", "all")
-        if not self._check_dependencies_satisfied(new_dependencies, dependency_type):
+        if not self._check_dependencies_satisfied(new_dependencies, dependency_type, tasks):
             initial_status = self._get_initial_status(child.get("template", "task"))
             if child.get("status") == initial_status:
                 child["status"] = "blocked"
@@ -307,6 +441,7 @@ class TaskManager:
 
         return True, "added"
 
+    @_write_transaction
     def remove_dependency(self, child_id: str, parent_id: str) -> Tuple[bool, str]:
         """删除一条依赖：child 不再依赖 parent。
 
@@ -332,7 +467,7 @@ class TaskManager:
         # 依赖都满足了就把 blocked 的任务放回初始状态（重新可认领）
         dependency_type = child.get("dependency_type", "all")
         if child.get("status") == "blocked" and self._check_dependencies_satisfied(
-            new_dependencies, dependency_type
+            new_dependencies, dependency_type, tasks
         ):
             child["status"] = self._get_initial_status(child.get("template", "task"))
 
@@ -414,9 +549,11 @@ class TaskManager:
         """执行实际的任务创建"""
         task_id = self._allocate_task_id(data, parent_id)
 
-        # 检查依赖是否满足
+        # 检查依赖是否满足（用当前快照，避免读盘拿到别处的旧状态）
         initial_status = self._get_initial_status(template)
-        if dependencies and not self._check_dependencies_satisfied(dependencies, dependency_type):
+        if dependencies and not self._check_dependencies_satisfied(
+            dependencies, dependency_type, data.get("tasks", [])
+        ):
             initial_status = "blocked"
 
         task = {
@@ -470,7 +607,7 @@ class TaskManager:
         if not ok:
             # 回滚：不留下"有元数据、无任务书"的僵尸任务
             data["tasks"].pop()
-            self._save(data)
+            rollback_ok = self._save(data)
             # 缺依赖和模板损坏是两回事：前者要装包，后者要修模板，
             # 报同一个错会让用户查错方向。
             # detail 形如 "jinja2_not_installed:No module named 'jinja2'"——
@@ -479,11 +616,15 @@ class TaskManager:
             if error_code not in ("jinja2_not_installed", "jinja2_import_failed"):
                 error_code = "task_file_create_failed"
                 raw_detail = detail
-            return False, {
+            result = {
                 "error": error_code,
                 "detail": raw_detail or detail,
                 "task_id": task_id,
             }
+            if not rollback_ok:
+                # 回滚也没写进去：如实告知，残留需要人工/doctor 处理
+                result["rollback_failed"] = True
+            return False, result
 
         # v3.3.0: 文档任务自动绑定
         if template != "doc-update":
@@ -564,6 +705,7 @@ class TaskManager:
             return None, f"duplicate_task_id:{len(dups[task_id])}"
         return self.get(task_id), None
 
+    @_write_transaction
     def update_status(self, task_id: str, status: str, force: bool = False) -> Tuple[bool, str]:
         data = self._load()
         if not data:
@@ -607,7 +749,8 @@ class TaskManager:
                             else:
                                 t["ralph"]["issues"] = constitution_result.get("failures", [])
 
-                            self._save(data)
+                            if not self._save(data):
+                                return False, "save_failed"
 
                             return (
                                 False,
@@ -623,7 +766,8 @@ class TaskManager:
                         if not self._validate_quality_passed(t):
                             t["status"] = status
                             t["updated_at"] = datetime.now().isoformat()
-                            self._save(data)
+                            if not self._save(data):
+                                return False, "save_failed"
                             return True, status
 
                     # optimizing -> truly_completed (质量检查通过 + Constitution验证)
@@ -642,9 +786,12 @@ class TaskManager:
                         if self._validate_quality_passed(t):
                             t["status"] = status
                             t["updated_at"] = datetime.now().isoformat()
-                            self._save(data)
+                            # 状态与本任务的解锁结果同一次落盘，避免"主状态成功、
+                            # 下游解锁丢失"的半截事务。
                             if self._is_final_status(t, status):
-                                self._unblock_dependents(task_id)
+                                self._unblock_dependents(task_id, data)
+                            if not self._save(data):
+                                return False, "save_failed"
                             return True, status
 
                     # optimizing -> force_completed (达到优化上限)
@@ -665,16 +812,18 @@ class TaskManager:
 
                             t["status"] = status
                             t["updated_at"] = datetime.now().isoformat()
-                            self._save(data)
                             if self._is_final_status(t, status):
-                                self._unblock_dependents(task_id)
+                                self._unblock_dependents(task_id, data)
+                            if not self._save(data):
+                                return False, "save_failed"
                             return True, status
 
                     # optimizing -> in_progress (修复后继续工作)
                     elif current_real_status == "optimizing" and status == "in_progress":
                         t["status"] = status
                         t["updated_at"] = datetime.now().isoformat()
-                        self._save(data)
+                        if not self._save(data):
+                            return False, "save_failed"
                         return True, status
 
                 # 正常状态流转
@@ -696,17 +845,20 @@ class TaskManager:
                     except:
                         pass  # 忽略释放锁失败的情况
 
-                self._save(data)
-
                 # 依赖满足检查 - 更新依赖此任务的其他任务
+                # 与主状态写进同一份快照，一次落盘。
                 if current == "completed" and status == self._get_initial_status(template):
-                    self._reblock_dependents(task_id)
+                    self._reblock_dependents(task_id, data)
                 elif self._is_final_status(t, status):
-                    self._unblock_dependents(task_id)
+                    self._unblock_dependents(task_id, data)
+
+                if not self._save(data):
+                    return False, "save_failed"
 
                 return True, status
         return False, "not_found"
 
+    @_write_transaction
     def skip_task(self, task_id: str, reason: str = "") -> Tuple[bool, str]:
         """跳过任务：暂时不做，隐藏出 ready，但可 recall 召回。不解锁下游依赖。"""
         data = self._load()
@@ -725,16 +877,19 @@ class TaskManager:
                 }
                 t["status"] = "skipped"
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "skipped"
         return False, "not_found"
 
+    @_write_transaction
     def cancel_task(self, task_id: str, reason: str = "") -> Tuple[bool, str]:
         """取消任务：作废（创建错/与目标无关）。视为依赖已了结，解锁下游。仍可 recall 召回。"""
         data = self._load()
         if not data:
             return False, "not_initialized"
-        for t in data.get("tasks", []):
+        tasks = data.get("tasks", [])
+        for t in tasks:
             if t.get("id") == task_id:
                 current = t.get("status", "pending")
                 if current in ("skipped", "cancelled"):
@@ -747,18 +902,27 @@ class TaskManager:
                 }
                 t["status"] = "cancelled"
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
                 # cancelled 视为依赖已了结 → 解锁依赖此任务的 blocked 任务
-                self._unblock_dependents(task_id)
+                # 与主状态写进同一份快照，一次落盘。
+                self._unblock_dependents(task_id, data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "cancelled"
         return False, "not_found"
 
+    @_write_transaction
     def recall_task(self, task_id: str) -> Tuple[bool, str]:
-        """召回：把 skipped/cancelled 任务恢复到初始状态，重新进入正常流程。"""
+        """召回：把 skipped/cancelled 任务恢复到初始状态，重新进入正常流程。
+
+        依赖未满足时必须回到 blocked：只把存储状态改回 pending，会让
+        get_context 把任务提前放进 can_take。get_ready_tasks 虽然会动态重算，
+        但两条入口不能给出相反结论。
+        """
         data = self._load()
         if not data:
             return False, "not_initialized"
-        for t in data.get("tasks", []):
+        tasks = data.get("tasks", [])
+        for t in tasks:
             if t.get("id") == task_id:
                 current = t.get("status", "pending")
                 if current in ("truly_completed", "force_completed") or self._is_final_status(
@@ -769,19 +933,25 @@ class TaskManager:
                     return False, f"not_lifecycle_state:{current}"
                 template = t.get("template", "task")
                 initial = self._get_initial_status(template)
+                target = initial
+                if not self._check_dependencies_satisfied(
+                    t.get("dependencies", []), t.get("dependency_type", "all"), tasks
+                ):
+                    target = "blocked"
                 t["lifecycle"] = {
                     "action": "recalled",
                     "reason": "",
                     "at": datetime.now().isoformat(),
                     "previous_status": current,
                 }
-                t["status"] = initial
+                t["status"] = target
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
-                # 依赖关系由 get_ready_tasks 动态重算，无需在此特殊处理
-                return True, initial
+                if not self._save(data):
+                    return False, "save_failed"
+                return True, target
         return False, "not_found"
 
+    @_write_transaction
     def reset_task(self, task_id: str, reason: str = "", force: bool = False) -> Tuple[bool, str]:
         """复位任务：把卡住的任务打回初始状态，等派重做。
 
@@ -797,7 +967,8 @@ class TaskManager:
         data = self._load()
         if not data:
             return False, "not_initialized"
-        for t in data.get("tasks", []):
+        tasks = data.get("tasks", [])
+        for t in tasks:
             if t.get("id") != task_id:
                 continue
 
@@ -815,12 +986,18 @@ class TaskManager:
                 return False, f"invalid_state:{current}"
 
             initial = self._get_initial_status(template)
+            # 依赖未满足就复位到 blocked，否则 get_context 会提前放行。
+            target = initial
+            if not self._check_dependencies_satisfied(
+                t.get("dependencies", []), t.get("dependency_type", "all"), tasks
+            ):
+                target = "blocked"
             now = datetime.now().isoformat()
 
             entry = {
                 "at": now,
                 "previous_status": current,
-                "status": initial,
+                "status": target,
                 "reason": reason,
                 "agent": get_agent_id(),
                 "forced": bool(force),
@@ -839,10 +1016,11 @@ class TaskManager:
                 ralph["quality_checks"] = {}
                 ralph["issues"] = []
 
-            t["status"] = initial
+            t["status"] = target
             t["updated_at"] = now
-            self._save(data)
-            return True, initial
+            if not self._save(data):
+                return False, "save_failed"
+            return True, target
         return False, "not_found"
 
     def _validate_constitution(
@@ -931,39 +1109,65 @@ class TaskManager:
         except Exception:
             return ["completed", "success", "finalized"]
 
-    def _check_dependencies_satisfied(self, dependencies: List[str], dependency_type: str) -> bool:
-        """检查依赖是否满足（宽松模式）"""
+    def _check_dependencies_satisfied(
+        self,
+        dependencies: List[str],
+        dependency_type: str = "all",
+        tasks: Optional[List[Dict[str, Any]]] = None,
+    ) -> bool:
+        """检查依赖是否满足（fail-closed）。
+
+        - 缺失的依赖不算已满足（过去会直接塞进 completed）；
+        - 读盘异常/非法 dependency_type 一律返回 False，绝不因异常而放行；
+        - tasks 可传入已加载快照，保证读-改-写事务内看到的是同一份数据。
+        """
         if not dependencies:
             return True
 
+        if dependency_type not in VALID_DEPENDENCY_TYPES:
+            return False
+
         try:
-            completed = []
+            if tasks is None:
+                data = self._load()
+                if not data:
+                    return False
+                tasks = data.get("tasks", [])
+
+            satisfied = 0
             for dep_id in dependencies:
-                dep_task = self.get(dep_id)
+                dep_task = self._find_task(tasks, dep_id)
                 if not dep_task:
-                    completed.append(dep_id)
+                    # 缺失依赖 = 未满足；不能 fail-open
                     continue
 
                 status = dep_task.get("status", "pending")
-                # cancelled 视为依赖已了结（取消解锁下游）；skipped 不算
-                if status in ("completed", "success", "finalized", "done", "cancelled"):
-                    completed.append(dep_id)
+                if status in DEP_SATISFIED_STATUSES:
+                    satisfied += 1
 
             if dependency_type == "all":
-                return len(completed) == len(dependencies)
-            else:
-                return len(completed) > 0
+                return satisfied == len(dependencies)
+            return satisfied > 0
         except Exception:
-            return True
+            return False
 
-    def _reblock_dependents(self, task_id: str):
-        """上游返工时，重新阻塞尚未开始且依赖不再满足的任务。"""
-        data = self._load()
-        if not data:
-            return
+    @_write_transaction
+    def _reblock_dependents(
+        self, task_id: str, data: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """上游返工时，重新阻塞尚未开始且依赖不再满足的任务。
+
+        data 传入时只修改这份快照、不落盘，由调用方与主状态一起保存。
+        """
+        persist = data is None
+        if data is None:
+            data = self._load()
+            if not data:
+                return False
 
         updated = False
-        for task in data.get("tasks", []):
+        tasks = data.get("tasks", [])
+        for task in tasks:
             dependencies = task.get("dependencies", [])
             if task_id not in dependencies:
                 continue
@@ -974,20 +1178,30 @@ class TaskManager:
                 continue
 
             dependency_type = task.get("dependency_type", "all")
-            if not self._check_dependencies_satisfied(dependencies, dependency_type):
+            if not self._check_dependencies_satisfied(dependencies, dependency_type, tasks):
                 task["status"] = "blocked"
                 task["updated_at"] = datetime.now().isoformat()
                 updated = True
 
-        if updated:
-            self._save(data)
+        if updated and persist:
+            return self._save(data)
+        return True
 
-    def _unblock_dependents(self, task_id: str):
-        """解锁依赖此任务的其他任务"""
+    @_write_transaction
+    def _unblock_dependents(
+        self, task_id: str, data: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """解锁依赖此任务的其他任务。
+
+        data 传入时只修改这份快照、不落盘，由调用方与主状态一起保存，
+        避免"主状态保存成功、下游解锁保存失败"的半截事务。
+        """
         try:
-            data = self._load()
-            if not data:
-                return
+            persist = data is None
+            if data is None:
+                data = self._load()
+                if not data:
+                    return False
 
             tasks = data.get("tasks", [])
             updated = False
@@ -1000,49 +1214,47 @@ class TaskManager:
                 if task_id not in dependencies:
                     continue
 
-                dependency_type = task.get("dependency_type", "all")
-                if self._check_dependencies_satisfied(dependencies, dependency_type):
+                # 快照里的 task_id 状态已经被调用方改过，这里能与其它依赖一起重算
+                if not self._blocking_dependencies(task, tasks):
                     template = task.get("template", "task")
                     initial_state = self._get_initial_status(template)
                     task["status"] = initial_state
                     task["updated_at"] = datetime.now().isoformat()
                     updated = True
 
-            if updated:
-                self._save(data)
+            if updated and persist:
+                if not self._save(data):
+                    return False
+            return True
         except Exception:
-            pass
+            return False
 
+    @_write_transaction
     def check_blocked_tasks(self) -> List[str]:
         """检查并解锁所有满足条件的blocked任务"""
-        unblocked = []
+        unblocked: List[str] = []
         try:
             data = self._load()
             if not data:
-                return unblocked
+                return []
 
             tasks = data.get("tasks", [])
-            updated = False
-
             for task in tasks:
                 if task.get("status") != "blocked":
                     continue
 
-                dependencies = task.get("dependencies", [])
-                dependency_type = task.get("dependency_type", "all")
-
-                if self._check_dependencies_satisfied(dependencies, dependency_type):
+                if not self._blocking_dependencies(task, tasks):
                     template = task.get("template", "task")
                     initial_state = self._get_initial_status(template)
                     task["status"] = initial_state
                     task["updated_at"] = datetime.now().isoformat()
                     unblocked.append(task["id"])
-                    updated = True
 
-            if updated:
-                self._save(data)
+            if unblocked and not self._save(data):
+                # 没写进去就不能报告"已解锁"
+                return []
         except Exception:
-            pass
+            return []
 
         return unblocked
 
@@ -1108,6 +1320,21 @@ class TaskManager:
             initial_state = states[0] if states else "pending"
 
             if task_status == initial_state:
+                # 状态是初始态不代表依赖已满足：recall/reset 或旧数据可能留下
+                # "pending 但依赖未完成"的记录，这里必须与 get_ready_tasks 同口径。
+                blocking = self._blocking_dependencies(t, tasks)
+                if blocking:
+                    blocked_tasks.append(
+                        {
+                            "id": t["id"],
+                            "desc": desc,
+                            "dependencies": t.get("dependencies", []),
+                            "dependency_type": t.get("dependency_type", "all"),
+                            "blocked_by": blocking,
+                        }
+                    )
+                    continue
+
                 req = t.get("output_req", "8k")
                 req_num = limit_map.get(req, 8)
 
@@ -1240,6 +1467,7 @@ class TaskManager:
             "updated_at": task.get("updated_at", ""),
         }
 
+    @_write_transaction
     def delete(self, task_id: str) -> bool:
         data = self._load()
         if not data:
@@ -1249,8 +1477,7 @@ class TaskManager:
         for i, t in enumerate(tasks):
             if t.get("id") == task_id:
                 tasks.pop(i)
-                self._save(data)
-                return True
+                return self._save(data)
         return False
 
     def get_children(self, task_id: str) -> List[Dict[str, Any]]:
@@ -1339,6 +1566,7 @@ class TaskManager:
                 "reason": f"预检失败：{str(e)}",
             }
 
+    @_write_transaction
     def recover_task_list(self) -> Tuple[bool, Dict[str, Any]]:
         """从 tasks/目录恢复任务列表"""
         import re
@@ -1466,7 +1694,8 @@ class TaskManager:
             except Exception as e:
                 recovered.append(f"{task_id}: {str(e)}")
 
-        self._save(data)
+        if not self._save(data):
+            return False, {"error": "save_failed", "recovered_tasks": recovered}
         return True, {
             "recovered_count": len(recovered),
             "recovered_tasks": recovered,
@@ -1587,6 +1816,7 @@ class TaskManager:
             },
         )
 
+    @_write_transaction
     def update_ralph_state(self, task_id: str, ralph_state: Dict[str, Any]) -> Tuple[bool, str]:
         """更新任务的 Ralph 状态"""
         data = self._load()
@@ -1599,7 +1829,8 @@ class TaskManager:
                 existing_ralph.update(ralph_state)
                 t["ralph"] = existing_ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "updated"
 
         return False, "not_found"
@@ -1640,6 +1871,7 @@ class TaskManager:
         transitions = self.template_manager.get_transitions_for_template(template)
         return transitions.get(current_status, [])
 
+    @_write_transaction
     def increment_iteration(self, task_id: str) -> Tuple[bool, int]:
         """增加迭代计数，返回新的迭代次数，并自动更新当前阶段"""
         data = self._load()
@@ -1659,7 +1891,8 @@ class TaskManager:
                 ralph["iteration"] = new_iteration
                 t["ralph"] = ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, current_iteration
 
                 self.update_iteration_stage(task_id)
 
@@ -1706,6 +1939,7 @@ class TaskManager:
 
         return {"passed": all_passed, "gates": gate_results}
 
+    @_write_transaction
     def record_quality_check(self, task_id: str, checks: Dict[str, bool]) -> Tuple[bool, str]:
         """记录质量检查结果"""
         data = self._load()
@@ -1720,11 +1954,13 @@ class TaskManager:
                 ralph["quality_checks"] = quality_checks
                 t["ralph"] = ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "updated"
 
         return False, "not_found"
 
+    @_write_transaction
     def add_optimization_history(self, task_id: str, entry: Dict[str, Any]) -> Tuple[bool, str]:
         """添加优化历史记录"""
         data = self._load()
@@ -1743,11 +1979,13 @@ class TaskManager:
                 ralph["optimization_history"] = optimization_history
                 t["ralph"] = ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "added"
 
         return False, "not_found"
 
+    @_write_transaction
     def record_gate_results(self, task_id: str, stage: int, gate_result: Dict[str, Any]) -> Tuple[bool, str]:
         """Record Constitution gate results for a stage."""
         data = self._load()
@@ -1769,11 +2007,13 @@ class TaskManager:
                 ralph["gate_results"] = gate_results
                 t["ralph"] = ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "recorded"
 
         return False, "not_found"
 
+    @_write_transaction
     def add_ralph_issue(
         self, task_id: str, issue_type: str, message: str, round_num: int = None
     ) -> Tuple[bool, str]:
@@ -1801,7 +2041,8 @@ class TaskManager:
                 ralph["issues"] = issues
                 t["ralph"] = ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "added"
 
         return False, "not_found"
@@ -1846,6 +2087,7 @@ class TaskManager:
 
         return tests_passed and lint_passed and acceptance_met
 
+    @_write_transaction
     def set_max_iterations(self, task_id: str, max_iterations: int) -> Tuple[bool, str]:
         """设置最大迭代次数"""
         data = self._load()
@@ -1858,7 +2100,8 @@ class TaskManager:
                 ralph["max_iterations"] = max_iterations
                 t["ralph"] = ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "updated"
 
         return False, "not_found"
@@ -1942,6 +2185,7 @@ class TaskManager:
 
         return stages[-1] if stages else None
 
+    @_write_transaction
     def update_iteration_stage(self, task_id: str) -> Tuple[bool, str]:
         """
         更新任务的当前迭代阶段到 ralph.current_stage 字段
@@ -1966,14 +2210,17 @@ class TaskManager:
         ralph["current_stage"] = stage
 
         data = self._load()
+        if not data:
+            return False, "not_initialized"
         for t in data.get("tasks", []):
             if t.get("id") == task_id:
                 t["ralph"] = ralph
                 t["updated_at"] = datetime.now().isoformat()
-                self._save(data)
+                if not self._save(data):
+                    return False, "save_failed"
                 return True, "updated"
 
-        return False, "save_failed"
+        return False, "not_found"
 
     def get_stage_suggestion(self, task_id: str) -> str:
         """
@@ -2147,6 +2394,7 @@ class TaskManager:
             "priority_checks": priority_checks,
         }
 
+    @_write_transaction
     def suggest_decomposition(self, task_id: str) -> Tuple[bool, Dict[str, Any]]:
         """
         分析任务并建议如何拆分成子任务
@@ -2293,7 +2541,8 @@ class TaskManager:
                 if t.get("id") == task_id:
                     t["_decomposition_suggestion"] = suggestion
                     break
-            self._save(data)
+            if not self._save(data):
+                return False, {"error": "save_failed"}
 
         return True, suggestion
 
@@ -2445,10 +2694,8 @@ class TaskManager:
 
         # done_statuses: 正向终态
         # hidden_from_ready: 任务自身从 ready 隐藏（含横向生命周期退出 skipped/cancelled）
-        # dep_satisfied: 作为依赖时算"已满足"（cancelled 解锁下游；skipped 不解锁）
         done_statuses = {"completed", "truly_completed", "force_completed"}
         hidden_from_ready = done_statuses | {"skipped", "cancelled"}
-        dep_satisfied = done_statuses | {"cancelled"}
         ready_tasks = []
 
         for task in data.get("tasks", []):
@@ -2475,31 +2722,10 @@ class TaskManager:
                     elif lock_status == LockStatus.LOCKED_BY_PARENT:
                         continue
 
-            # Check if blocked by dependencies
-            dependencies = task.get("dependencies", [])
-            dependency_type = task.get("dependency_type", "all")
-            blocked_by = []
-
-            for dep_id in dependencies:
-                dep_task = self.get(dep_id)
-                if not dep_task:
-                    # Missing dependency task - consider it as blocking
-                    blocked_by.append({"id": dep_id, "reason": "task_not_found"})
-                    continue
-
-                dep_status = dep_task.get("status", "pending")
-                if dep_status not in dep_satisfied:
-                    blocked_by.append(
-                        {
-                            "id": dep_id,
-                            "status": dep_status,
-                            "description": dep_task.get("description", "")[:50],
-                        }
-                    )
-
-            if dependency_type == "all" and blocked_by:
-                continue
-            elif dependency_type == "any" and len(blocked_by) == len(dependencies):
+            # Check if blocked by dependencies.
+            # 缺失依赖阻塞，非法 dependency_type 按 all 处理（fail-closed）。
+            blocked_by = self._blocking_dependencies(task, data.get("tasks", []))
+            if blocked_by:
                 continue
 
             # Check parent task dependencies (for parent tasks, ensure parent is completed)
@@ -2592,43 +2818,15 @@ class TaskManager:
             return []
 
         blocked_tasks = []
-        # cancelled 视为依赖已了结（与 get_ready_tasks 的 dep_satisfied 一致）
-        completed_statuses = {"completed", "truly_completed", "force_completed", "cancelled"}
+        tasks = data.get("tasks", [])
 
-        for task in data.get("tasks", []):
+        for task in tasks:
             task_id = task.get("id", "")
 
-            # Check if blocked by dependencies
-            dependencies = task.get("dependencies", [])
-            dependency_type = task.get("dependency_type", "all")
-            blocking_deps = []
-
-            for dep_id in dependencies:
-                dep_task = self.get(dep_id)
-                if not dep_task:
-                    blocking_deps.append({"id": dep_id, "reason": "task_not_found"})
-                    continue
-
-                dep_status = dep_task.get("status", "pending")
-                if dep_status not in completed_statuses:
-                    blocking_deps.append(
-                        {
-                            "id": dep_id,
-                            "status": dep_status,
-                            "description": dep_task.get("description", "")[:50],
-                        }
-                    )
-
-            if dependency_type == "all" and blocking_deps:
-                blocked_tasks.append(
-                    {
-                        "id": task_id,
-                        "description": task.get("description", ""),
-                        "priority": task.get("priority", "P1"),
-                        "blocked_by": blocking_deps,
-                    }
-                )
-            elif dependency_type == "any" and len(blocking_deps) == len(dependencies):
+            # 与 get_ready_tasks 共用同一套依赖口径：
+            # 缺失依赖阻塞，cancelled 视为已了结，非法 dependency_type 按 all。
+            blocking_deps = self._blocking_dependencies(task, tasks)
+            if blocking_deps:
                 blocked_tasks.append(
                     {
                         "id": task_id,
