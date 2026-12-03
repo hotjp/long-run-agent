@@ -2405,6 +2405,138 @@ class LRACLI:
                 json_mode,
             )
 
+    def cmd_deps_command(
+        self, args_list: List[str], dependents: bool = False, json_mode: bool = False
+    ):
+        """deps 子命令分发。
+
+        兼容三种形态（位置参数用 nargs="*" 收，才能同时吃下这三种）：
+          lra deps <task_id>                    查看依赖
+          lra deps <task_id> --dependents       查看谁依赖它
+          lra deps add <child> <parent>         child 依赖 parent
+          lra deps remove <child> <parent>      解除依赖
+        """
+        if not args_list:
+            print(
+                "用法: lra deps <task_id> | lra deps add <child> <parent> "
+                "| lra deps remove <child> <parent>"
+            )
+            sys.exit(1)
+
+        action = args_list[0]
+        if action in ("add", "remove"):
+            if len(args_list) != 3:
+                print(f"❌ 用法: lra deps {action} <child> <parent>")
+                sys.exit(1)
+            if action == "add":
+                self.cmd_deps_add(args_list[1], args_list[2], json_mode)
+            else:
+                self.cmd_deps_remove(args_list[1], args_list[2], json_mode)
+            return
+
+        if len(args_list) != 1:
+            print("❌ 用法: lra deps <task_id>")
+            sys.exit(1)
+
+        self.cmd_deps(args_list[0], dependents, json_mode)
+
+    def cmd_deps_add(self, child_id: str, parent_id: str, json_mode: bool = False):
+        """给子任务添加依赖：child 依赖 parent"""
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        success, msg = self.task_manager.add_dependency(child_id, parent_id)
+        if not success:
+            if json_mode:
+                output({"ok": False, "error": msg, "child": child_id, "parent": parent_id}, True)
+            else:
+                print(f"❌ {self._deps_error_message(msg, child_id, parent_id)}")
+            sys.exit(1)
+
+        task = self.task_manager.get(child_id) or {}
+        dependencies = task.get("dependencies", [])
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "child": child_id,
+                    "parent": parent_id,
+                    "dependencies": dependencies,
+                    "status": task.get("status"),
+                },
+                True,
+            )
+            return
+
+        print(f"✅ 已添加依赖：{child_id} 依赖 {parent_id}")
+        print(f"   {child_id} 当前依赖：{', '.join(dependencies) if dependencies else '无'}")
+        if task.get("status") == "blocked":
+            print(f"   ⚠️  {parent_id} 尚未完成，{child_id} 已置为 blocked（不可认领）")
+
+    def cmd_deps_remove(self, child_id: str, parent_id: str, json_mode: bool = False):
+        """删除依赖：child 不再依赖 parent"""
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        success, msg = self.task_manager.remove_dependency(child_id, parent_id)
+        if not success:
+            if json_mode:
+                output({"ok": False, "error": msg, "child": child_id, "parent": parent_id}, True)
+            else:
+                print(f"❌ {self._deps_error_message(msg, child_id, parent_id)}")
+            sys.exit(1)
+
+        task = self.task_manager.get(child_id) or {}
+        dependencies = task.get("dependencies", [])
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "child": child_id,
+                    "parent": parent_id,
+                    "dependencies": dependencies,
+                    "status": task.get("status"),
+                },
+                True,
+            )
+            return
+
+        print(f"✅ 已删除依赖：{child_id} 不再依赖 {parent_id}")
+        print(f"   {child_id} 当前依赖：{', '.join(dependencies) if dependencies else '无'}")
+        if task.get("status") not in ("blocked",):
+            print(f"   {child_id} 当前状态：{task.get('status')}")
+
+    @staticmethod
+    def _deps_error_message(msg: str, child_id: str, parent_id: str) -> str:
+        """把 task_manager 的错误码翻译成人话"""
+        if msg.startswith("cycle_dependency:"):
+            return f"会形成循环依赖：{msg.split(':', 1)[1]}"
+        if msg == "child_not_found":
+            return f"任务不存在：{child_id}"
+        if msg == "parent_not_found":
+            return f"任务不存在：{parent_id}"
+        if msg == "self_dependency":
+            return "任务不能依赖自己"
+        if msg == "dependency_exists":
+            return f"依赖已存在：{child_id} 已经依赖 {parent_id}"
+        if msg == "dependency_not_found":
+            return f"依赖不存在：{child_id} 没有依赖 {parent_id}"
+        if msg == "save_failed":
+            return "写入 task_list.json 失败"
+        if msg == "not_initialized":
+            return "项目未初始化，请先运行 lra init"
+        return msg
+
     def cmd_check_blocked(self, json_mode: bool = False):
         """检查并解锁 blocked 任务"""
         if not self._check_project():
@@ -3974,8 +4106,20 @@ Recommended workflow:
     subparsers.add_parser("version", help="Show version")
 
     # deps
-    deps_p = subparsers.add_parser("deps", help="View task dependencies")
-    deps_p.add_argument("task_id")
+    deps_p = subparsers.add_parser(
+        "deps",
+        help="View or edit task dependencies",
+        epilog=(
+            "用法:\n"
+            "  lra deps <task_id>                    查看依赖\n"
+            "  lra deps <task_id> --dependents       查看谁依赖它\n"
+            "  lra deps add <child> <parent>         child 依赖 parent\n"
+            "  lra deps remove <child> <parent>      解除依赖"
+        ),
+    )
+    # 位置参数用 nargs="*"：既兼容旧的 lra deps <task_id>，
+    # 也能吃下 add / remove 的两个 id（argparse 的子命令写法会把旧形态吃掉）
+    deps_p.add_argument("deps_args", nargs="*", metavar="TASK_ID")
     deps_p.add_argument(
         "--dependents", action="store_true", help="Show tasks that depend on this task"
     )
@@ -4317,7 +4461,7 @@ Examples:
     elif args.command == "version":
         output({"version": CURRENT_VERSION}, json_mode)
     elif args.command == "deps":
-        cli.cmd_deps(args.task_id, args.dependents, json_mode)
+        cli.cmd_deps_command(args.deps_args, args.dependents, json_mode)
     elif args.command == "check-blocked":
         cli.cmd_check_blocked(json_mode)
     elif args.command == "set-priority":
