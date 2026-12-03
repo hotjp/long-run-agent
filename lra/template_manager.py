@@ -6,6 +6,7 @@ v3.2 - Jinja2 模板引擎支持
 
 import logging
 import os
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,96 @@ try:
     JINJA2_AVAILABLE = True
 except ImportError:
     JINJA2_AVAILABLE = False
+
+
+# 规格类变量（deliverables / acceptance）按"列表"语义处理：
+# 传字符串时按行拆分，传列表时原样保留。
+# 不归一化的话，Jinja2 的 {% for item in deliverables %} 会把字符串拆成一个个字符，
+# 任务书里就会出现 "- s / - r / - c" 这种垃圾。
+def _normalize_spec_list(value: Any) -> List[str]:
+    """把规格变量归一化成字符串列表"""
+    if value is None:
+        return []
+
+    if isinstance(value, str):
+        candidates = value.splitlines()
+    elif isinstance(value, (list, tuple)):
+        candidates = []
+        for item in value:
+            if isinstance(item, str):
+                candidates.extend(item.splitlines())
+            elif item is not None:
+                candidates.append(str(item))
+    else:
+        candidates = [str(value)]
+
+    return [c.strip() for c in candidates if c and c.strip()]
+
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
+
+
+def _find_section(text: str, keyword: str) -> Optional[Tuple[int, int, int, int]]:
+    """定位以 keyword 开头的标题段落。
+
+    返回 (标题起始, 标题结束, 内容起始, 内容结束)；找不到返回 None。
+    """
+    lines = text.split("\n")
+    starts = []
+    pos = 0
+    for line in lines:
+        starts.append(pos)
+        pos += len(line) + 1
+
+    for i, line in enumerate(lines):
+        m = _HEADING_RE.match(line)
+        if not m or not m.group(2).startswith(keyword):
+            continue
+
+        heading_start = starts[i]
+        heading_end = heading_start + len(line)
+        body_start = min(heading_end + 1, len(text))
+        body_end = len(text)
+        for j in range(i + 1, len(lines)):
+            if _HEADING_RE.match(lines[j]):
+                body_end = starts[j]
+                break
+        return heading_start, heading_end, body_start, body_end
+
+    return None
+
+
+def _section_renders(source: str, keyword: str, variable: str) -> bool:
+    """模板的 keyword 段落里是否已经渲染了 variable"""
+    bounds = _find_section(source, keyword)
+    if bounds is None:
+        return False
+    return variable in source[bounds[2] : bounds[3]]
+
+
+def _inject_items(text: str, keyword: str, items: List[str], checkbox: bool = False) -> str:
+    """把 items 写进 keyword 对应的段落。
+
+    - 段落不存在：整段追加到文末
+    - 段落里只有一个 HTML 注释占位：用清单替换它
+      （issue #5 的场景：模板写着 "<!-- 请列出交付物 -->"，规格却只在 json 里）
+    - 其它情况：清单插到标题下方，原有内容保留
+    """
+    prefix = "- [ ] " if checkbox else "- "
+    rendered = "\n".join(prefix + item for item in items)
+
+    bounds = _find_section(text, keyword)
+    if bounds is None:
+        title = f"## {keyword}" + ("（完成前必填）" if checkbox else "")
+        return text.rstrip("\n") + f"\n\n{title}\n\n{rendered}\n"
+
+    heading_start, heading_end, body_start, body_end = bounds
+    body = text[body_start:body_end].strip()
+    if body.startswith("<!--") and body.endswith("-->") and body.count("<!--") == 1:
+        # 只有占位注释：直接换成清单，不留"空占位 + 清单"两段
+        return text[:body_start] + "\n" + rendered + "\n\n" + text[body_end:]
+
+    return text[:heading_end] + "\n\n" + rendered + text[heading_end:]
 
 
 class TemplateManager:
@@ -592,6 +683,7 @@ pytest tests/test_xxx.py -v
 
         engine = template.get("template_engine", "jinja2")
         structure = template.get("structure", "# {{ id }}\n\n## 描述\n")
+        template_source = structure
 
         if engine == "jinja2":
             if not JINJA2_AVAILABLE:
@@ -601,12 +693,16 @@ pytest tests/test_xxx.py -v
                 status = probe_dependency("jinja2", "jinja2", "渲染任务书模板（Jinja2 语法）")
                 return False, f"{status.error_code}:{status.detail}"
             try:
-                structure = self._render_jinja2(structure, task_id, title, variables)
+                structure = self._render_jinja2(template_source, task_id, title, variables)
             except Exception as e:
                 # 模板语法错误等渲染异常：返回明确的失败原因，而不是抛栈
                 return False, f"template_render_error:{type(e).__name__}: {e}"
         else:
-            structure = self._render_simple(structure, task_id, title)
+            structure = self._render_simple(template_source, task_id, title)
+
+        # 规格兜底：模板没渲染 deliverables / acceptance 时由 LRA 补上，
+        # 否则规格只落在 task_list.json 里，人和 agent 读任务书都看不到（issue #5）
+        structure = self._ensure_spec_sections(structure, variables, template_source)
 
         tasks_dir = Config.get_tasks_dir()
         os.makedirs(tasks_dir, exist_ok=True)
@@ -642,10 +738,46 @@ pytest tests/test_xxx.py -v
 
         # 支持直接访问 variables 中的字段
         if variables:
-            context.update(variables)
+            context.update(self._normalize_spec_variables(variables))
 
         return tpl.render(**context)
 
+    @staticmethod
+    def _normalize_spec_variables(variables: Dict[str, Any]) -> Dict[str, Any]:
+        """规格类变量按列表语义归一化（deliverables / acceptance）。
+
+        传字符串时按行拆分：Jinja2 的 {% for %} 会把字符串拆成一个个字符，
+        任务书里会出现 "- s / - r / - c" 这种垃圾。
+        """
+        normalized = dict(variables)
+        for key in ("deliverables", "acceptance"):
+            if key in normalized:
+                normalized[key] = _normalize_spec_list(normalized[key])
+        return normalized
+
+    def _ensure_spec_sections(
+        self, rendered: str, variables: Optional[Dict[str, Any]], template_source: str
+    ) -> str:
+        """保证任务书里读得到规格（交付物 / 验收清单）。
+
+        模板作者可以用 Jinja 自己渲染 deliverables / acceptance；
+        LRA 只在模板没有渲染时兜底补上，避免同一份规格在任务书里出现两遍。
+        """
+        if not variables:
+            return rendered
+
+        deliverables = _normalize_spec_list(variables.get("deliverables"))
+        acceptance = _normalize_spec_list(variables.get("acceptance"))
+
+        # 模板里提过 deliverables 就算它自己负责渲染（内置模板与自定义模板都适用）
+        if deliverables and "deliverables" not in template_source:
+            rendered = _inject_items(rendered, "交付物", deliverables)
+
+        # 验收标准要落到"验证证据"的勾选项里：模板没在验证证据段渲染 acceptance 才补
+        if acceptance and not _section_renders(template_source, "验证证据", "acceptance"):
+            rendered = _inject_items(rendered, "验证证据", acceptance, checkbox=True)
+
+        return rendered
     def _render_simple(self, template_str: str, task_id: str, title: str) -> str:
         """简单字符串替换（向后兼容）"""
         return template_str.replace("{id}", task_id).replace("{title}", title or task_id)
