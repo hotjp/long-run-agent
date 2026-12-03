@@ -17,7 +17,7 @@ from lra.cli_extensions import CLIExtensions
 from lra.config import CURRENT_VERSION, Config, get_agent_id, validate_project_initialized
 from lra.deps import fix_hint_for, missing_install_hint
 from lra.errors import format_error_display, get_error_with_action
-from lra.locks_manager import LocksManager
+from lra.locks_manager import LocksManager, LockStatus
 from lra.parsers import parse_dependencies, parse_variables
 from lra.quality_checker import QualityChecker
 from lra.records_manager import RecordsManager
@@ -847,15 +847,29 @@ class LRACLI:
             output({"error": "not_initialized"}, json_mode)
             return
 
-        # Get ready tasks
+        # Get ready tasks（顶层任务）
+        # limit 先不传：子任务要并进来之后再一起截断，否则 --limit 会把子任务挤掉
         ready_tasks = self.task_manager.get_ready_tasks(
             locks_manager=self.locks_manager,
             sort=sort,
-            limit=limit,
+            limit=None,
             priority_filter=priority_filter,
             assignee_filter=assignee_filter,
             unassigned_only=unassigned_only,
         )
+
+        # 子任务也算 ready：split 出来的子任务才是真正该干的活，
+        # 只列顶层任务会让 agent 按 ready 找活时漏掉真正的单子。
+        ready_tasks.extend(
+            self._collect_ready_children(
+                priority_filter=priority_filter,
+                assignee_filter=assignee_filter,
+                unassigned_only=unassigned_only,
+            )
+        )
+        ready_tasks = self._sort_ready_tasks(ready_tasks, sort)
+        if limit:
+            ready_tasks = ready_tasks[:limit]
 
         # Get blocked tasks for --explain
         blocked_tasks = []
@@ -920,6 +934,138 @@ class LRACLI:
             self._print_blocked_tasks(blocked_tasks)
 
         print("Run 'lra show <id>' for details.")
+
+    def _collect_ready_children(
+        self,
+        priority_filter: Optional[str] = None,
+        assignee_filter: Optional[str] = None,
+        unassigned_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """收集"已经可以认领"的子任务。
+
+        判定口径与 TaskManager.get_ready_tasks 一致（状态、依赖、锁、过滤条件），
+        唯一区别是去掉了"父任务必须已完成"这道闸门——
+        子任务的放行由锁机制决定（父任务认领后要先 publish），
+        而不是等父任务跑完。
+        """
+        locks = self.locks_manager.get_all_locks()
+
+        # 与 get_ready_tasks 保持同一套状态口径
+        done_statuses = {"completed", "truly_completed", "force_completed"}
+        hidden_from_ready = done_statuses | {"skipped", "cancelled"}
+        dep_satisfied = done_statuses | {"cancelled"}
+
+        children: List[Dict[str, Any]] = []
+        for task in self.task_manager.list_all():
+            parent_id = task.get("parent_id")
+            if not parent_id:
+                continue
+
+            task_id = task.get("id", "")
+            if task.get("status", "pending") in hidden_from_ready:
+                continue
+
+            # 依赖是否满足（与 get_ready_tasks 同口径：cancelled 视为已了结）
+            dependencies = task.get("dependencies", []) or []
+            dependency_type = task.get("dependency_type", "all")
+            blocked_by = []
+            for dep_id in dependencies:
+                dep_task = self.task_manager.get(dep_id)
+                if not dep_task:
+                    blocked_by.append({"id": dep_id, "reason": "task_not_found"})
+                    continue
+                dep_status = dep_task.get("status", "pending")
+                if dep_status not in dep_satisfied:
+                    blocked_by.append(
+                        {
+                            "id": dep_id,
+                            "status": dep_status,
+                            "description": dep_task.get("description", "")[:50],
+                        }
+                    )
+            if dependency_type == "all" and blocked_by:
+                continue
+            if dependency_type == "any" and len(blocked_by) == len(dependencies):
+                continue
+
+            # 父任务被认领但还没 publish：子任务的认领闸门还关着
+            parent_lock = locks.get(parent_id)
+            if (
+                parent_lock
+                and parent_lock.get("status") == LockStatus.CLAIMED
+                and not parent_lock.get("children_published", False)
+            ):
+                continue
+
+            lock = locks.get(task_id)
+            # 父任务锁着子任务：publish 之后才会放行
+            if lock and lock.get("status") == LockStatus.LOCKED_BY_PARENT:
+                continue
+
+            assignee = None
+            if lock and lock.get("status") == LockStatus.CLAIMED:
+                session_id = lock.get("session_id", "")
+                if "_" in session_id:
+                    parts = session_id.split("_")
+                    if session_id.split("_")[0] == task_id and len(parts) >= 3:
+                        assignee = "_".join(parts[1:3])
+                    else:
+                        assignee = session_id
+                else:
+                    assignee = session_id
+                # 别人占着的活不算 ready（除非就是要看自己名下的）
+                if not self.locks_manager._check_orphan(lock):
+                    if assignee_filter:
+                        if assignee_filter not in session_id:
+                            continue
+                    elif unassigned_only:
+                        continue
+
+            if priority_filter and task.get("priority") != priority_filter:
+                continue
+            if assignee_filter and assignee != assignee_filter:
+                continue
+            if unassigned_only and assignee is not None:
+                continue
+
+            children.append(
+                {
+                    "id": task_id,
+                    "title": task.get("description", ""),
+                    "priority": task.get("priority", "P1"),
+                    "status": task.get("status", "pending"),
+                    "parent_id": parent_id,
+                    "blocked_by": blocked_by if blocked_by else None,
+                    "assignee": assignee,
+                }
+            )
+
+        return children
+
+    @staticmethod
+    def _sort_ready_tasks(tasks: List[Dict[str, Any]], sort: str) -> List[Dict[str, Any]]:
+        """ready 列表排序（顶层 + 子任务合并后要重新排一次）。"""
+
+        def task_number(task_id: str) -> int:
+            parts = task_id.split("_")
+            if len(parts) >= 2:
+                try:
+                    return int(parts[-1])
+                except ValueError:
+                    pass
+            return 999
+
+        if sort == "oldest":
+            tasks.sort(key=lambda t: (task_number(t.get("id", "")), t.get("id", "")))
+        else:
+            priority_order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+            tasks.sort(
+                key=lambda t: (
+                    priority_order.get(t.get("priority", "P1"), 1),
+                    t.get("id", ""),
+                )
+            )
+        return tasks
 
     def _print_blocked_tasks(self, blocked_tasks: List[Dict[str, Any]]):
         """Print blocked tasks with reasons."""
@@ -3750,7 +3896,18 @@ def main():
     list_p.add_argument("--compact", action="store_true", help="Compact output")
 
     # ready
-    ready_p = subparsers.add_parser("ready", help="Show tasks ready to work on")
+    ready_p = subparsers.add_parser(
+        "ready",
+        help="Show tasks ready to work on",
+        description=(
+            "列出可以开工的任务。\n"
+            "\n"
+            "包含顶层任务和已经可以认领的子任务（split 出来的才是真正该干的活）。\n"
+            "子任务还在等父任务放行时不会出现在这里：父任务被认领后要先 lra publish，\n"
+            "或者父任务先跑完。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ready_p.add_argument("--json", action="store_true", help="JSON output")
     ready_p.add_argument("-n", "--limit", type=int, default=None, help="Max tasks to show")
     ready_p.add_argument(
