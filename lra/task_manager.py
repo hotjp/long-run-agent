@@ -621,10 +621,6 @@ class TaskManager:
                     # completed -> optimizing (质量检查不通过)
                     if current_real_status == "completed" and status == "optimizing":
                         if not self._validate_quality_passed(t):
-                            if not self.template_manager.validate_transition(
-                                template, current, status
-                            ):
-                                return False, f"invalid_transition:{current}->{status}"
                             t["status"] = status
                             t["updated_at"] = datetime.now().isoformat()
                             self._save(data)
@@ -682,7 +678,9 @@ class TaskManager:
                         return True, status
 
                 # 正常状态流转
-                if not self.template_manager.validate_transition(template, current, status):
+                if not force and not self.template_manager.validate_transition(
+                    template, current, status
+                ):
                     return False, f"invalid_transition:{current}->{status}"
 
                 t["status"] = status
@@ -701,7 +699,9 @@ class TaskManager:
                 self._save(data)
 
                 # 依赖满足检查 - 更新依赖此任务的其他任务
-                if self._is_final_status(t, status):
+                if current == "completed" and status == self._get_initial_status(template):
+                    self._reblock_dependents(task_id)
+                elif self._is_final_status(t, status):
                     self._unblock_dependents(task_id)
 
                 return True, status
@@ -761,6 +761,10 @@ class TaskManager:
         for t in data.get("tasks", []):
             if t.get("id") == task_id:
                 current = t.get("status", "pending")
+                if current in ("truly_completed", "force_completed") or self._is_final_status(
+                    t, current
+                ):
+                    return False, f"invalid_state:{current}"
                 if current not in ("skipped", "cancelled"):
                     return False, f"not_lifecycle_state:{current}"
                 template = t.get("template", "task")
@@ -951,6 +955,32 @@ class TaskManager:
                 return len(completed) > 0
         except Exception:
             return True
+
+    def _reblock_dependents(self, task_id: str):
+        """上游返工时，重新阻塞尚未开始且依赖不再满足的任务。"""
+        data = self._load()
+        if not data:
+            return
+
+        updated = False
+        for task in data.get("tasks", []):
+            dependencies = task.get("dependencies", [])
+            if task_id not in dependencies:
+                continue
+
+            template = task.get("template", "task")
+            initial_state = self._get_initial_status(template)
+            if task.get("status") != initial_state:
+                continue
+
+            dependency_type = task.get("dependency_type", "all")
+            if not self._check_dependencies_satisfied(dependencies, dependency_type):
+                task["status"] = "blocked"
+                task["updated_at"] = datetime.now().isoformat()
+                updated = True
+
+        if updated:
+            self._save(data)
 
     def _unblock_dependents(self, task_id: str):
         """解锁依赖此任务的其他任务"""
@@ -1602,9 +1632,9 @@ class TaskManager:
                 # truly_completed 和 force_completed 是终态
                 return []
 
-        # Ralph Loop: completed 状态可以进入 optimizing 进行优化
+        # Ralph Loop: 仅质量检查未通过时可以进入 optimizing
         if current_status == "completed":
-            return ["optimizing"]
+            return [] if self._validate_quality_passed(task) else ["optimizing"]
 
         # 正常模板状态转换
         transitions = self.template_manager.get_transitions_for_template(template)
