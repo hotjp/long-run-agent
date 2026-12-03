@@ -26,8 +26,28 @@ from lra.parsers import parse_dependencies, parse_variables
 from lra.quality_checker import QualityChecker
 from lra.records_manager import RecordsManager
 from lra.task_manager import TaskManager
-from lra.template_manager import TemplateManager
 from lra.tips import TIPS_CONFIG
+
+
+class _NoColorTheme:
+    def __getattr__(self, name):
+        return ""
+
+
+class _RawDescriptionHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    def _set_color(self, color):
+        try:
+            super()._set_color(color)
+        except ImportError:
+            self._theme = _NoColorTheme()
+            self._decolor = lambda text: text
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("formatter_class", _RawDescriptionHelpFormatter)
+        super().__init__(*args, **kwargs)
+
 
 try:
     from lra.system_check import SystemCheckTask
@@ -128,6 +148,8 @@ class LRACLI:
     @property
     def template_manager(self):
         if self._template_manager is None:
+            from lra.template_manager import TemplateManager
+
             self._template_manager = TemplateManager()
         return self._template_manager
 
@@ -983,10 +1005,10 @@ class LRACLI:
         # 与 get_ready_tasks 保持同一套状态口径
         done_statuses = {"completed", "truly_completed", "force_completed"}
         hidden_from_ready = done_statuses | {"skipped", "cancelled"}
-        dep_satisfied = done_statuses | {"cancelled"}
 
         children: List[Dict[str, Any]] = []
-        for task in self.task_manager.list_all():
+        all_tasks = self.task_manager.list_all()
+        for task in all_tasks:
             parent_id = task.get("parent_id")
             if not parent_id:
                 continue
@@ -995,27 +1017,10 @@ class LRACLI:
             if task.get("status", "pending") in hidden_from_ready:
                 continue
 
-            # 依赖是否满足（与 get_ready_tasks 同口径：cancelled 视为已了结）
-            dependencies = task.get("dependencies", []) or []
-            dependency_type = task.get("dependency_type", "all")
-            blocked_by = []
-            for dep_id in dependencies:
-                dep_task = self.task_manager.get(dep_id)
-                if not dep_task:
-                    blocked_by.append({"id": dep_id, "reason": "task_not_found"})
-                    continue
-                dep_status = dep_task.get("status", "pending")
-                if dep_status not in dep_satisfied:
-                    blocked_by.append(
-                        {
-                            "id": dep_id,
-                            "status": dep_status,
-                            "description": dep_task.get("description", "")[:50],
-                        }
-                    )
-            if dependency_type == "all" and blocked_by:
-                continue
-            if dependency_type == "any" and len(blocked_by) == len(dependencies):
+            # 依赖是否满足（与 get_ready_tasks 共用同一套 fail-closed 口径：
+            # 缺失依赖阻塞，非法 dependency_type 按 all 处理）
+            blocked_by = self.task_manager._blocking_dependencies(task, all_tasks)
+            if blocked_by:
                 continue
 
             # 父任务被认领但还没 publish：子任务的认领闸门还关着
@@ -4239,9 +4244,9 @@ def main():
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         description=f"LRA v{CLI_VERSION} - AI Agent Task Manager with Quality Assurance",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_RawDescriptionHelpFormatter,
         epilog=AGENT_GUIDE,
     )
     parser.add_argument("--json", action="store_true", help="JSON output")
@@ -4320,7 +4325,7 @@ def main():
             "子任务还在等父任务放行时不会出现在这里：父任务被认领后要先 lra publish，\n"
             "或者父任务先跑完。"
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_RawDescriptionHelpFormatter,
     )
     ready_p.add_argument("--json", action="store_true", help="JSON output")
     ready_p.add_argument("-n", "--limit", type=int, default=None, help="Max tasks to show")
@@ -4542,7 +4547,7 @@ Recommended workflow:
             "  lra ready              # 子任务出现在 ready 里\n"
             "  lra claim task_001_01  # 认领子任务"
         ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_RawDescriptionHelpFormatter,
     )
     publish_p.add_argument("task_id", help="父任务 ID")
     publish_p.add_argument(
@@ -4605,7 +4610,7 @@ Recommended workflow:
         "deps",
         help="View or edit task dependencies",
         # RawDescription：epilog 里的换行要原样保留，默认 formatter 会把它压成一行
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_RawDescriptionHelpFormatter,
         epilog=(
             "用法:\n"
             "  lra deps <task_id>                    查看依赖\n"
