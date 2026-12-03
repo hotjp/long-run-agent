@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """
-LRA CLI v5.4.0
+LRA CLI
 AI Agent 任务管理 + 质量保障
+
+版本号不在这里写死：统一取 CLI_VERSION（见 _resolve_cli_version）。
+以前 docstring / banner / argparse description 里各写了一个版本号，
+跟 `lra version` 报的对不上，同一套 CLI 能自称两个版本。
 """
 
 import argparse
+import importlib.metadata
 import json
 import os
 import random
@@ -33,8 +38,30 @@ except:
     HAS_SYSTEM_CHECK = False
 
 
-AGENT_GUIDE = """
-LRA v5.4.0 | AI Agent 任务管理 + 质量保障 + Constitution
+def _resolve_cli_version() -> str:
+    """解析 CLI 对外展示的版本号。
+
+    版本号的唯一真相是 pyproject.toml 的 version：
+    - 装成包之后 importlib.metadata 能读到它（打包/安装都会带上 pyproject 的 version）
+    - 直接从源码跑（没装）时读不到，回落到 config.CURRENT_VERSION
+      （它必须与 pyproject.toml 一致，tests/test_issue5_cli_surface.py 守着这条不变量）
+
+    任何异常都回落，不让版本号这种装饰性信息把 CLI 启动搞挂。
+    """
+    try:
+        return importlib.metadata.version("long-run-agent")
+    except importlib.metadata.PackageNotFoundError:
+        # 源码直跑（未安装）：没有包元数据，用与 pyproject.toml 一致的常量
+        return CURRENT_VERSION
+    except Exception:
+        return CURRENT_VERSION
+
+
+CLI_VERSION = _resolve_cli_version()
+
+
+AGENT_GUIDE = f"""
+LRA v{CLI_VERSION} | AI Agent 任务管理 + 质量保障 + Constitution
 
 🚀 快速开始
    lra start                           # 智能启动（推荐）
@@ -3949,7 +3976,7 @@ def main():
             pass
 
     parser = argparse.ArgumentParser(
-        description="LRA v5.4.0 - AI Agent Task Manager with Quality Assurance",
+        description=f"LRA v{CLI_VERSION} - AI Agent Task Manager with Quality Assurance",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=AGENT_GUIDE,
     )
@@ -4651,7 +4678,7 @@ Examples:
     elif args.command == "guide":
         print(AGENT_GUIDE)
     elif args.command == "version":
-        output({"version": CURRENT_VERSION}, json_mode)
+        output({"version": CLI_VERSION}, json_mode)
     elif args.command == "deps":
         cli.cmd_deps(args.task_id, args.dependents, json_mode)
     elif args.command == "check-blocked":
