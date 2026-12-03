@@ -9,7 +9,6 @@ AI Agent 任务管理 + 质量保障
 """
 
 import argparse
-import importlib.metadata
 import json
 import os
 import random
@@ -49,11 +48,15 @@ def _resolve_cli_version() -> str:
     任何异常都回落，不让版本号这种装饰性信息把 CLI 启动搞挂。
     """
     try:
+        # 惰性 import：importlib.metadata 在部分 Python 版本里会把 inspect 拉进 import 链，
+        # 若项目目录里有同名文件遮蔽标准库（issue #5 的 shadowed env 场景），
+        # 顶层 import 会让**所有**命令直接挂掉。挪进函数里 + 整体兜住即可。
+        import importlib.metadata
+
         return importlib.metadata.version("long-run-agent")
-    except importlib.metadata.PackageNotFoundError:
-        # 源码直跑（未安装）：没有包元数据，用与 pyproject.toml 一致的常量
-        return CURRENT_VERSION
     except Exception:
+        # 包没装、元数据读不到、或环境遮蔽 —— 一律回落到与 pyproject.toml 一致的常量，
+        # 不让「取版本号」这种装饰性动作把命令拖死。
         return CURRENT_VERSION
 
 
