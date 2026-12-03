@@ -882,6 +882,36 @@ class TaskManager:
             print(f"⚠️  Constitution验证异常: {e}")
             return {"passed": True, "failures": [], "warnings": [f"Constitution验证异常: {e}"]}
 
+    def evaluate_constitution_gate(
+        self, task_id: str, check_non_negotiable_only: bool = False
+    ) -> Dict[str, Any]:
+        """公开的 Constitution 门控求值入口。
+
+        lra set <id> completed 与 lra check <id> 必须走同一套求值，
+        否则 agent 会撞上"check 说过了、set 却拦下来"的自相矛盾。
+        enforcement=disabled 时 set completed 根本不拦，这里也只报告不判失败。
+        """
+        task = self.get(task_id)
+        if not task:
+            return {
+                "passed": False,
+                "failures": ["task_not_found"],
+                "warnings": [],
+                "gate_results": [],
+                "enforcement": "disabled",
+                "enforced": False,
+            }
+
+        config = self._load_config()
+        enforcement = config.get("constitution", {}).get("enforcement", "disabled")
+
+        result = self._validate_constitution(
+            task_id, task, task.get("template", "task"), check_non_negotiable_only
+        )
+        result["enforcement"] = enforcement
+        result["enforced"] = enforcement == "enabled"
+        return result
+
     def _is_final_status(self, task: Dict[str, Any], status: str) -> bool:
         """判断是否为终态"""
         template = task.get("template", "task")
