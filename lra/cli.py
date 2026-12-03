@@ -1213,7 +1213,7 @@ class LRACLI:
             return
 
         # ID 重复时明确报错：静默命中其中一条会让 worker 拿到别的任务书
-        task, lookup_err = self.task_manager.get_unique(task_id)
+        raw_task, lookup_err = self.task_manager.get_unique(task_id)
         if lookup_err:
             self._report_lookup_error(task_id, lookup_err, json_mode)
             return
@@ -1222,6 +1222,13 @@ class LRACLI:
         if not task:
             output({"error": "not_found"}, json_mode)
             return
+
+        # 任务规格（requirements / acceptance / deliverables）：create / split 时写进
+        # tasks[].variables，可 show 之前根本不输出——agent 只拿到一句 desc，
+        # 对不上验收标准，规格等于白写。没有规格就不加这个 key，不塞空对象。
+        variables = (raw_task or {}).get("variables") or {}
+        if variables:
+            task["variables"] = variables
 
         lock = self.locks_manager.get_lock(task_id)
         if lock:
@@ -1269,8 +1276,31 @@ class LRACLI:
             if ralph_state and ralph_state.get("iteration", 0) > 0:
                 self._display_iteration_guidance(task_id, task)
             self._display_ralph_loop_status(task_id, ralph_state)
+            if variables:
+                # 规格单独排版：混在 key: value 的裸 dump 里没人读得下去
+                task.pop("variables", None)
+                self._display_task_spec(variables)
 
         output(task, json_mode)
+
+    def _display_task_spec(self, variables: Dict[str, Any]):
+        """打印任务规格（requirements / acceptance / deliverables / design）。
+
+        规格常是多行文本，塞进 key: value 的裸 dump 里读不下去，
+        所以单独排版成一块——agent 靠它判断"这活儿要做成什么样"。
+        """
+        print("\n📋 任务规格:")
+        for key, value in variables.items():
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            print(f"   {key}:")
+            if isinstance(value, list):
+                for item in value:
+                    print(f"     - {item}")
+            else:
+                for line in str(value).splitlines():
+                    print(f"     {line}")
+        print()
 
     def _report_lookup_error(self, task_id: str, lookup_err: str, json_mode: bool = False):
         """
