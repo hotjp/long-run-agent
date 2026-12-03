@@ -9,7 +9,15 @@ from lra.config import CURRENT_VERSION, Config, GitHelper, SafeJson
 from lra.locks_manager import LocksManager, LockStatus
 from lra.records_manager import RecordsManager
 from lra.task_manager import TaskManager
-from lra.template_manager import TemplateManager
+
+
+def __getattr__(name):
+    if name == "TemplateManager":
+        from lra.template_manager import TemplateManager
+
+        return TemplateManager
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "__version__",

@@ -14,7 +14,6 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from lra.config import Config, SafeJson, get_agent_id
-from lra.template_manager import TemplateManager
 
 # 公开 API 只接受这两种依赖聚合方式。
 # 其他值过去会同时跳过 get_ready_tasks 的 all/any 分支 → 依赖过滤被直接绕过。
@@ -48,24 +47,36 @@ def _get_task_list_lock(path: str):
         return lock
 
 
-def _write_transaction(method):
+def _write_transaction(method=None, *, allow_lock_import_failure=False):
     """把整个读-改-写过程放进同一把跨进程文件锁。
 
     只给 _save 加锁不够：读发生在锁外时，两个进程会各自基于旧快照写入，
     后写者覆盖前者（丢更新 / 丢依赖 / 分配重复 ID）。这里锁住方法全程，
-    并复用进程内锁对象保证嵌套调用可重入。
+    并复用进程内锁对象保证嵌套调用可重入。仅初始化和创建允许在锁依赖
+    被环境遮蔽时回落，其它写操作仍必须取得文件锁。
     """
 
-    @functools.wraps(method)
-    def wrapper(self, *args, **kwargs):
-        lock = _get_task_list_lock(self.task_list_path)
-        lock.acquire()
-        try:
-            return method(self, *args, **kwargs)
-        finally:
-            lock.release()
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(self, *args, **kwargs):
+            try:
+                lock = _get_task_list_lock(self.task_list_path)
+            except ImportError:
+                if not allow_lock_import_failure:
+                    raise
+                return func(self, *args, **kwargs)
 
-    return wrapper
+            lock.acquire()
+            try:
+                return func(self, *args, **kwargs)
+            finally:
+                lock.release()
+
+        return wrapper
+
+    if method is None:
+        return decorate
+    return decorate(method)
 
 
 class TaskManager:
@@ -78,6 +89,8 @@ class TaskManager:
     @property
     def template_manager(self):
         if self._template_manager is None:
+            from lra.template_manager import TemplateManager
+
             self._template_manager = TemplateManager()
         return self._template_manager
 
@@ -87,7 +100,7 @@ class TaskManager:
     def _save(self, data: Dict[str, Any]) -> bool:
         return SafeJson.write(self.task_list_path, data)
 
-    @_write_transaction
+    @_write_transaction(allow_lock_import_failure=True)
     def init_project(self, name: str, template: str) -> Tuple[bool, str]:
         Config.ensure_dirs()
 
@@ -116,7 +129,7 @@ class TaskManager:
             return "task"
         return config.get("default_template", "task")
 
-    @_write_transaction
+    @_write_transaction(allow_lock_import_failure=True)
     def create(
         self,
         description: str,

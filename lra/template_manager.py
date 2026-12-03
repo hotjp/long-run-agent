@@ -4,7 +4,6 @@
 v3.2 - Jinja2 模板引擎支持
 """
 
-import logging
 import os
 import re
 from datetime import datetime
@@ -113,11 +112,27 @@ def _inject_items(text: str, keyword: str, items: List[str], checkbox: bool = Fa
     return text[:heading_end] + "\n\n" + rendered + text[heading_end:]
 
 
+class _NullLogger:
+    def info(self, *args, **kwargs):
+        pass
+
+    def warning(self, *args, **kwargs):
+        pass
+
+    def error(self, *args, **kwargs):
+        pass
+
+
 class TemplateManager:
     def __init__(self):
         self.templates_dir = Config.get_templates_dir()
         os.makedirs(self.templates_dir, exist_ok=True)
-        self.logger = logging.getLogger(__name__)
+        try:
+            import logging
+
+            self.logger = logging.getLogger(__name__)
+        except ImportError:
+            self.logger = _NullLogger()
         self._ensure_builtin_templates()
 
     def _ensure_builtin_templates(self):
