@@ -2260,8 +2260,131 @@ class LRACLI:
         output(result if success else {"error": "claim_failed", "detail": result}, json_mode)
 
     def cmd_publish(self, task_id: str, json_mode: bool = False):
+        """发布父任务的子任务：把子任务放出来，让它们可以被认领。
+
+        语义（issue #5 问的就是这个）：
+        - publish 只动锁，不改任务状态：子任务本来就是 pending，pending 就是"待认领"
+        - 真正生效的是两件事：
+          1) 释放父任务对子任务的 LOCKED_BY_PARENT 锁
+          2) 在父任务锁上标记 children_published，打开子任务的认领闸门
+             （父任务被认领时，子任务本来是 claim 不掉的）
+        - 前置条件：父任务必须已被认领。没认领就没有"父任务锁着子任务"这回事。
+        - 以前只报一句 "released N children"，N=0 时完全看不出到底发生了什么，
+          所以这里逐个列出子任务发布前后的可认领状态。
+        """
+        if not self._check_project():
+            output({"error": "not_initialized"}, json_mode)
+            return
+
+        task = self.task_manager.get(task_id)
+        if not task:
+            output({"error": "not_found", "task_id": task_id}, json_mode)
+            return
+
+        children = self.task_manager.get_children(task_id)
+        lock = self.locks_manager.get_lock(task_id)
+        if not lock or lock.get("status") != LockStatus.CLAIMED:
+            # 没被认领就没有可释放的子任务锁，如实说清楚，别报 ok
+            payload = {
+                "ok": False,
+                "error": "not_claimed",
+                "task_id": task_id,
+                "message": "not_claimed",
+                "detail": f"{task_id} 未被认领，没有子任务锁可以释放",
+                "hint": f"先认领父任务: lra claim {task_id}",
+            }
+            if json_mode:
+                output(payload, json_mode)
+            else:
+                print(f"❌ {payload['detail']}")
+                print(f"   {payload['hint']}")
+            return
+
+        # 发布前先记下子任务的状态：发布后要能说清"到底改了什么"
+        before = {}
+        for child in children:
+            child_id = child.get("id", "")
+            child_lock = self.locks_manager.get_lock(child_id)
+            before[child_id] = {
+                "lock_status": child_lock.get("status") if child_lock else None,
+                "claimable": self.locks_manager.can_claim(child_id)[0],
+            }
+
         success, msg = self.locks_manager.publish_children(task_id)
-        output({"ok": success, "message": msg}, json_mode)
+        if not success:
+            output({"ok": False, "error": msg, "task_id": task_id}, json_mode)
+            return
+
+        released = 0
+        newly_claimable = 0
+        already_claimable = 0
+        details = []
+        for child in children:
+            child_id = child.get("id", "")
+            child_lock = self.locks_manager.get_lock(child_id)
+            lock_status = child_lock.get("status") if child_lock else None
+            if (
+                before[child_id]["lock_status"] == LockStatus.LOCKED_BY_PARENT
+                and lock_status != LockStatus.LOCKED_BY_PARENT
+            ):
+                released += 1
+            can_claim, reason = self.locks_manager.can_claim(child_id)
+            if can_claim and not before[child_id]["claimable"]:
+                newly_claimable += 1
+            elif can_claim:
+                already_claimable += 1
+            details.append(
+                {
+                    "id": child_id,
+                    "status": child.get("status", "pending"),
+                    "lock_status": lock_status,
+                    "claimable": can_claim,
+                    "reason": reason,
+                }
+            )
+
+        if not children:
+            message = f"{task_id} 没有子任务，无需发布"
+        elif released == 0 and newly_claimable == 0:
+            # 重复 publish：子任务早就放出来了，别再报一个让人困惑的 0
+            message = (
+                f"{task_id} 的 {len(children)} 个子任务状态没变"
+                f"（{already_claimable} 个可认领），本次没有新的释放"
+            )
+        else:
+            message = (
+                f"已发布 {len(children)} 个子任务：{released} 个解除父锁，"
+                f"{newly_claimable} 个变为可认领（子任务状态仍是 pending，pending 就是待认领）"
+            )
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "task_id": task_id,
+                    "released": released,
+                    "newly_claimable": newly_claimable,
+                    "already_claimable": already_claimable,
+                    "children": details,
+                    "message": message,
+                },
+                json_mode,
+            )
+            return
+
+        if not children:
+            print(f"ℹ️ {message}")
+            print(f"   提示: lra split {task_id} --plan '[{{\"desc\": \"...\"}}]' 可以拆出子任务")
+            return
+
+        print(f"✅ {message}")
+        for detail in details:
+            if detail["claimable"]:
+                mark = "可认领"
+            else:
+                mark = f"暂不可认领（{detail['reason']}）"
+            print(f"   - {detail['id']}: {detail['status']} → {mark}")
+        print("   下一步: lra ready  # 看可认领的活，lra claim <子任务> 认领")
 
     def cmd_skip(self, task_id: str, reason: str = "", json_mode: bool = False):
         """跳过任务：暂时不做，隐藏出 ready，可 lra recall 召回。"""
@@ -4107,7 +4230,33 @@ Recommended workflow:
     subparsers.add_parser("claim", help="Claim task").add_argument("task_id")
 
     # publish
-    subparsers.add_parser("publish", help="Publish children").add_argument("task_id")
+    publish_p = subparsers.add_parser(
+        "publish",
+        help="发布子任务（释放父任务对子任务的锁）",
+        description=(
+            "发布父任务的子任务，让它们可以被认领。\n"
+            "\n"
+            "publish 只动锁，不改任务状态：子任务本来就是 pending，pending 就是『待认领』。\n"
+            "真正生效的是两件事：\n"
+            "  1) 释放父任务对子任务的 LOCKED_BY_PARENT 锁\n"
+            "  2) 在父任务锁上标记 children_published，打开子任务的认领闸门\n"
+            "     （父任务被认领时，子任务本来是 claim 不掉的）\n"
+            "\n"
+            "前置条件：父任务必须先被认领（lra claim <父任务>），否则报错并提示。\n"
+            "输出会逐个列出子任务发布后的状态与可认领性。\n"
+            "\n"
+            "示例:\n"
+            "  lra claim task_001     # 先认领父任务\n"
+            "  lra publish task_001   # 放子任务出来\n"
+            "  lra ready              # 子任务出现在 ready 里\n"
+            "  lra claim task_001_01  # 认领子任务"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    publish_p.add_argument("task_id", help="父任务 ID")
+    publish_p.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="JSON 输出"
+    )
 
     # pause
     pause_p = subparsers.add_parser("pause", help="Pause task")
