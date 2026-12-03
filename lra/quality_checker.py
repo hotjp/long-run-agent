@@ -557,6 +557,9 @@ class QualityChecker:
                     result = self._check_testing(code_files)
 
             result["passed"] = result.get("score", 0) >= 60
+            # 各 _check_* 方法返回的结果里没有 type，补回去：
+            # 少了它，报告里每项门控都显示成 unknown，agent 看不出是哪项没过
+            result.setdefault("type", gate_type)
 
         except Exception as e:
             result["issues"].append(

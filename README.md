@@ -437,6 +437,9 @@ lra set task_001 force_next_stage  # 强制进入下一阶段
 |------|------|
 | `lra deps <id>` | 查看任务依赖 |
 | `lra deps <id> --dependents` | 查看依赖此任务的其他任务 |
+| `lra deps add <child> <parent>` | 添加依赖（child 依赖 parent，成环会被拒） |
+| `lra deps remove <child> <parent>` | 删除依赖 |
+| `lra check <id>` | 跑质量门控（Constitution + 模板质量门控，未过时退出码非 0） |
 | `lra check-blocked` | 检查并解锁 blocked 任务 |
 
 ### 优先级命令

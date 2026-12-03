@@ -74,7 +74,7 @@ LRA v{CLI_VERSION} | AI Agent 任务管理 + 质量保障 + Constitution
    任务: list | create | show | set | split | decompose | search
    执行: claim | heartbeat | checkpoint | pause | resume | publish
    测试: regression-test | browser-test | quality-check
-   依赖: deps | check-blocked
+   依赖: deps | check | check-blocked
    批量: batch set|delete|claim
    生命周期: skip | cancel | recall | reset
 
@@ -2731,6 +2731,262 @@ class LRACLI:
                 json_mode,
             )
 
+    def cmd_deps_command(
+        self, args_list: List[str], dependents: bool = False, json_mode: bool = False
+    ):
+        """deps 子命令分发。
+
+        兼容三种形态（位置参数用 nargs="*" 收，才能同时吃下这三种）：
+          lra deps <task_id>                    查看依赖
+          lra deps <task_id> --dependents       查看谁依赖它
+          lra deps add <child> <parent>         child 依赖 parent
+          lra deps remove <child> <parent>      解除依赖
+        """
+        if not args_list:
+            print(
+                "用法: lra deps <task_id> | lra deps add <child> <parent> "
+                "| lra deps remove <child> <parent>"
+            )
+            sys.exit(1)
+
+        action = args_list[0]
+        if action in ("add", "remove"):
+            if len(args_list) != 3:
+                print(f"❌ 用法: lra deps {action} <child> <parent>")
+                sys.exit(1)
+            if action == "add":
+                self.cmd_deps_add(args_list[1], args_list[2], json_mode)
+            else:
+                self.cmd_deps_remove(args_list[1], args_list[2], json_mode)
+            return
+
+        if len(args_list) != 1:
+            print("❌ 用法: lra deps <task_id>")
+            sys.exit(1)
+
+        self.cmd_deps(args_list[0], dependents, json_mode)
+
+    def cmd_deps_add(self, child_id: str, parent_id: str, json_mode: bool = False):
+        """给子任务添加依赖：child 依赖 parent"""
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        success, msg = self.task_manager.add_dependency(child_id, parent_id)
+        if not success:
+            if json_mode:
+                output({"ok": False, "error": msg, "child": child_id, "parent": parent_id}, True)
+            else:
+                print(f"❌ {self._deps_error_message(msg, child_id, parent_id)}")
+            sys.exit(1)
+
+        task = self.task_manager.get(child_id) or {}
+        dependencies = task.get("dependencies", [])
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "child": child_id,
+                    "parent": parent_id,
+                    "dependencies": dependencies,
+                    "status": task.get("status"),
+                },
+                True,
+            )
+            return
+
+        print(f"✅ 已添加依赖：{child_id} 依赖 {parent_id}")
+        print(f"   {child_id} 当前依赖：{', '.join(dependencies) if dependencies else '无'}")
+        if task.get("status") == "blocked":
+            print(f"   ⚠️  {parent_id} 尚未完成，{child_id} 已置为 blocked（不可认领）")
+
+    def cmd_deps_remove(self, child_id: str, parent_id: str, json_mode: bool = False):
+        """删除依赖：child 不再依赖 parent"""
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        success, msg = self.task_manager.remove_dependency(child_id, parent_id)
+        if not success:
+            if json_mode:
+                output({"ok": False, "error": msg, "child": child_id, "parent": parent_id}, True)
+            else:
+                print(f"❌ {self._deps_error_message(msg, child_id, parent_id)}")
+            sys.exit(1)
+
+        task = self.task_manager.get(child_id) or {}
+        dependencies = task.get("dependencies", [])
+
+        if json_mode:
+            output(
+                {
+                    "ok": True,
+                    "child": child_id,
+                    "parent": parent_id,
+                    "dependencies": dependencies,
+                    "status": task.get("status"),
+                },
+                True,
+            )
+            return
+
+        print(f"✅ 已删除依赖：{child_id} 不再依赖 {parent_id}")
+        print(f"   {child_id} 当前依赖：{', '.join(dependencies) if dependencies else '无'}")
+        if task.get("status") not in ("blocked",):
+            print(f"   {child_id} 当前状态：{task.get('status')}")
+
+    @staticmethod
+    def _deps_error_message(msg: str, child_id: str, parent_id: str) -> str:
+        """把 task_manager 的错误码翻译成人话"""
+        if msg.startswith("cycle_dependency:"):
+            return f"会形成循环依赖：{msg.split(':', 1)[1]}"
+        if msg == "child_not_found":
+            return f"任务不存在：{child_id}"
+        if msg == "parent_not_found":
+            return f"任务不存在：{parent_id}"
+        if msg == "self_dependency":
+            return "任务不能依赖自己"
+        if msg == "dependency_exists":
+            return f"依赖已存在：{child_id} 已经依赖 {parent_id}"
+        if msg == "dependency_not_found":
+            return f"依赖不存在：{child_id} 没有依赖 {parent_id}"
+        if msg == "save_failed":
+            return "写入 task_list.json 失败"
+        if msg == "not_initialized":
+            return "项目未初始化，请先运行 lra init"
+        return msg
+
+    def cmd_check(self, task_id: str, json_mode: bool = False):
+        """跑质量门控（Constitution 门控 + 模板质量门控）。
+
+        口径与 lra set <id> completed 一致：
+        - Constitution 门控：同一份 _validate_constitution 求值
+        - 模板质量门控：set completed 之后紧接着跑的就是 check_quality_by_template
+
+        退出码非 0 表示"现在标 completed 过不去"——agent 靠退出码决定是修还是标。
+        """
+        if not self._check_project():
+            if json_mode:
+                output({"error": "not_initialized"}, True)
+            else:
+                print("❌ 项目未初始化，请先运行 lra init")
+            sys.exit(1)
+
+        task, lookup_err = self.task_manager.get_unique(task_id)
+        if lookup_err:
+            self._report_lookup_error(task_id, lookup_err, json_mode)
+            sys.exit(1)
+        if not task:
+            if json_mode:
+                output({"error": "not_found", "task_id": task_id}, True)
+            else:
+                print(f"❌ 任务不存在：{task_id}")
+            sys.exit(1)
+
+        template = task.get("template", "task")
+
+        # Constitution 门控：与 set completed 同一份求值
+        constitution = self.task_manager.evaluate_constitution_gate(task_id)
+
+        # 模板质量门控：set completed 之后紧接着跑的就是这一套
+        try:
+            quality = QualityChecker().check_quality_by_template(task_id, template)
+        except Exception as e:
+            quality = {
+                "score": 0,
+                "max_score": 100,
+                "checks": [],
+                "failed_required": [],
+                "issues": [{"message": f"质量检查异常: {e}"}],
+                "error": str(e),
+            }
+
+        constitution_passed = bool(constitution.get("passed"))
+        constitution_enforced = bool(constitution.get("enforced"))
+        failed_required = quality.get("failed_required", [])
+
+        # 退出码口径：
+        # - Constitution 未过且 enforcement=enabled → set completed 会被拦下来
+        # - required 质量门控未过 → set completed 之后任务会被打回 optimizing，
+        #   等于"这次完成不算数"，agent 应当去 optimizing 修
+        constitution_ok = constitution_passed or not constitution_enforced
+        quality_ok = not failed_required
+        passed = constitution_ok and quality_ok
+
+        report = {
+            "ok": passed,
+            "task_id": task_id,
+            "template": template,
+            "passed": passed,
+            "constitution": {
+                "passed": constitution_passed,
+                "enforced": constitution_enforced,
+                "enforcement": constitution.get("enforcement", "disabled"),
+                "gates": constitution.get("gate_results", []),
+                "failures": constitution.get("failures", []),
+                "warnings": constitution.get("warnings", []),
+            },
+            "quality": {
+                "score": quality.get("score", 0),
+                "max_score": quality.get("max_score", 100),
+                "checks": quality.get("checks", []),
+                "failed_required": failed_required,
+            },
+        }
+
+        if json_mode:
+            output(report, True)
+        else:
+            self._print_check_report(report)
+
+        if not passed:
+            sys.exit(1)
+
+    def _print_check_report(self, report: Dict[str, Any]):
+        """打印可读的门控报告：哪些门控过了、哪些没过、为什么"""
+        print(f"🔍 质量门控检查: {report['task_id']}（模板: {report['template']}）\n")
+
+        constitution = report["constitution"]
+        print("Constitution 门控:")
+        gates = constitution.get("gates", [])
+        if not gates:
+            print("   （没有可求值的门控）")
+        for gate in gates:
+            mark = "✅" if gate.get("passed") else "❌"
+            required = "" if gate.get("required", True) else "（非必需）"
+            name = gate.get("gate_name", "unnamed")
+            print(f"   {mark} {name}{required}: {gate.get('message', '')}")
+        if not constitution.get("enforced"):
+            print(
+                "   ⚠️ Constitution 强制执行未开启"
+                f"（constitution.enforcement={constitution.get('enforcement')}）："
+                "本节仅供参考，lra set <id> completed 不会因此被拦截"
+            )
+        print()
+
+        quality = report["quality"]
+        print(f"质量门控（得分 {quality.get('score', 0)}/{quality.get('max_score', 100)}）:")
+        for check in quality.get("checks", []):
+            mark = "✅" if check.get("passed") else "❌"
+            required = "（必需）" if check.get("required") else "（非必需）"
+            check_type = check.get("type", "unknown")
+            print(f"   {mark} {check_type}{required} 得分 {check.get('score', 0)}")
+            for issue in check.get("issues", [])[:3]:
+                print(f"       - {issue.get('message', issue)}")
+        print()
+
+        if report.get("passed"):
+            print("✅ 结论: 通过 —— 可以标记 completed")
+        else:
+            print("❌ 结论: 未通过 —— 先修问题，或 lra set <id> optimizing 进入优化循环")
+
     def cmd_check_blocked(self, json_mode: bool = False):
         """检查并解锁 blocked 任务"""
         if not self._check_project():
@@ -4337,11 +4593,29 @@ Recommended workflow:
     subparsers.add_parser("version", help="Show version")
 
     # deps
-    deps_p = subparsers.add_parser("deps", help="View task dependencies")
-    deps_p.add_argument("task_id")
+    deps_p = subparsers.add_parser(
+        "deps",
+        help="View or edit task dependencies",
+        # RawDescription：epilog 里的换行要原样保留，默认 formatter 会把它压成一行
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "用法:\n"
+            "  lra deps <task_id>                    查看依赖\n"
+            "  lra deps <task_id> --dependents       查看谁依赖它\n"
+            "  lra deps add <child> <parent>         child 依赖 parent\n"
+            "  lra deps remove <child> <parent>      解除依赖"
+        ),
+    )
+    # 位置参数用 nargs="*"：既兼容旧的 lra deps <task_id>，
+    # 也能吃下 add / remove 的两个 id（argparse 的子命令写法会把旧形态吃掉）
+    deps_p.add_argument("deps_args", nargs="*", metavar="TASK_ID")
     deps_p.add_argument(
         "--dependents", action="store_true", help="Show tasks that depend on this task"
     )
+
+    # check
+    check_p = subparsers.add_parser("check", help="Run quality gates for a task")
+    check_p.add_argument("task_id")
 
     # check-blocked
     subparsers.add_parser("check-blocked", help="Check and unblock blocked tasks")
@@ -4680,7 +4954,9 @@ Examples:
     elif args.command == "version":
         output({"version": CLI_VERSION}, json_mode)
     elif args.command == "deps":
-        cli.cmd_deps(args.task_id, args.dependents, json_mode)
+        cli.cmd_deps_command(args.deps_args, args.dependents, json_mode)
+    elif args.command == "check":
+        cli.cmd_check(args.task_id, json_mode)
     elif args.command == "check-blocked":
         cli.cmd_check_blocked(json_mode)
     elif args.command == "set-priority":
