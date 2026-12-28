@@ -12,7 +12,7 @@ LRA (Long-Run-Agent) v5.0 已成功从 `long-run-agent` 重命名为 `lra`。
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/clawdbot-ai/long-run-agent.git
+git clone https://github.com/hotjp/long-run-agent.git
 cd long-run-agent
 
 # 2. 安装

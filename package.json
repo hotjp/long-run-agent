@@ -17,12 +17,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/clawdbot-ai/long-run-agent.git"
+    "url": "https://github.com/hotjp/long-run-agent.git"
   },
   "bugs": {
-    "url": "https://github.com/clawdbot-ai/long-run-agent/issues"
+    "url": "https://github.com/hotjp/long-run-agent/issues"
   },
-  "homepage": "https://github.com/clawdbot-ai/long-run-agent#readme",
+  "homepage": "https://github.com/hotjp/long-run-agent#readme",
   "bin": {
     "lra": "./bin/lra.js"
   },

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "long-run-agent"
-version = "5.6.0"
+version = "5.6.1"
 description = "A powerful framework for managing long-running AI Agent tasks with quality assurance"
 readme = "README.md"
 license = {text = "MIT"}
@@ -47,10 +47,10 @@ full = ["pytest>=7.0", "playwright>=1.40.0"]
 lra = "lra.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/clawdbot-ai/long-run-agent"
-Documentation = "https://github.com/clawdbot-ai/long-run-agent#readme"
-Repository = "https://github.com/clawdbot-ai/long-run-agent"
-Issues = "https://github.com/clawdbot-ai/long-run-agent/issues"
+Homepage = "https://github.com/hotjp/long-run-agent"
+Documentation = "https://github.com/hotjp/long-run-agent#readme"
+Repository = "https://github.com/hotjp/long-run-agent"
+Issues = "https://github.com/hotjp/long-run-agent/issues"
 
 [tool.setuptools]
 packages = ["lra", "lra.relay"]
